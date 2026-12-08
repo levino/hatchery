@@ -1,21 +1,25 @@
 /**
  * Shared contracts for hatchery-compute (issue #10).
  *
- * Agents (Claude Code sessions inside drones) rent disposable worker machines
- * through a per-drone Unix socket (`compute.sock`). The creds-service on the
- * host owns every real credential (the provider token) and enforces all
- * limits; the drone only ever sees per-machine SSH keys. Code moves only over
- * SSH: the drone pushes to root@<machine>:/work and fetches back from there.
+ * Each drone normally has ONE shared "work machine" (Hetzner Cloud) that all of
+ * its agents use, each in its own folder /work/<agent>. Agents get it through a
+ * per-drone Unix socket (`compute.sock`). The creds-service on the host owns
+ * every real credential (the provider token) and enforces all limits; the drone
+ * only ever sees per-machine SSH keys. Code moves only over SSH: the drone
+ * pushes to root@<machine>:/work/<agent> and fetches back from there.
  *
  * Module map (each file owns one concern):
  *   hetzner.ts    Hetzner Cloud implementation of ComputeProvider
  *   policy.ts     limit + budget checks (pure functions)
  *   ledger.ts     persistent machine/run state + cost accounting
- *   cloudinit.ts  user-data for a worker (SSH key, ready marker)
+ *   cloudinit.ts  user-data for a worker (SSH key, workdir helper, ready marker),
+ *                 plus the load-sample and rescue scripts run on it
+ *   load.ts       load samples -> load/billing/idle view (pure functions)
  *   ssh.ts        per-machine keypairs, ssh exec, readiness probe
  *   service.ts    ComputeService: the operations behind the tools
  *   socket.ts     HTTP-over-Unix-socket API per drone (compute.sock)
- *   reaper.ts     cleanup loop: expired / orphaned / never-ready machines
+ *   reaper.ts     cleanup loop: samples load, then deletes expired / idle at
+ *                 hour end / orphaned / never-ready machines; rescue retention
  */
 
 // ---------------------------------------------------------------------------
@@ -98,8 +102,20 @@ export interface ComputeConfig {
   bootTimeoutSec: number;
   /** A run without heartbeat for this long is dead. Default 900. */
   runStaleSec: number;
-  /** Reaper interval. Default 300. */
+  /** Reaper (and load sampling) interval. Default 300. */
   reapIntervalSec: number;
+  /** Type for create when the caller names none. Default "cx43". */
+  defaultType: string;
+  /** A machine idle this long is deleted at the end of its paid hour. Default 20. */
+  idleMinutes: number;
+  /** "End of the paid hour" = at most this many minutes left in it. Default 8. */
+  hourEndMinutes: number;
+  /** upgradeSuggested once load5 >= cores for this long. Default 45. */
+  upgradeAfterMinutes: number;
+  /** Rescue bundles older than this are deleted. Default 7. */
+  rescueRetentionDays: number;
+  /** Cap for all rescue bundles of one drone, oldest deleted first. Default 2048. */
+  rescueMaxMbPerDrone: number;
 }
 
 export interface Limits {
@@ -140,11 +156,42 @@ export interface MachineRecord {
   expiresAt: string; // ISO
   readyAt?: string; // ISO, set once the readiness probe succeeded
   destroyedAt?: string; // ISO
-  destroyReason?: string; // "agent" | "expired" | "orphaned" | "boot-timeout" | "resize" | "manual"
+  destroyReason?: string; // "agent" | "expired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "manual"
   /** Path (host side) of the private key, under <socketDir>/_compute/keys/. */
   keyPath: string;
   /** Paths of rescue bundles written before destroy. */
   rescued?: string[];
+  /** Replaced by a newer machine (resize / force_new): no longer handed out by create, deleted when idle at its hour end. */
+  retiring?: boolean;
+  retiredAt?: string; // ISO
+  /** Last load samples, oldest first (at most SAMPLE_KEEP). */
+  samples?: LoadSample[];
+  /** Last moment the machine was in use: create/exec through the service, or a busy sample. See load.ts. */
+  lastBusyAt?: string; // ISO
+  /** Runs (MCP sessions) that got it from create or ran exec on it. */
+  users?: MachineUser[];
+  /** Entries of /work at the last sample. */
+  workDirs?: string[];
+}
+
+export interface MachineUser {
+  run: string;
+  agent: string;
+  at: string; // ISO, last create/exec
+}
+
+/** One `sampleScript` run on a machine. */
+export interface LoadSample {
+  at: string; // ISO
+  load1: number;
+  load5: number;
+  load15: number;
+  cores: number;
+  memUsedPct: number;
+  /** Established SSH connections other than the sampler's own; -1 if unknown. */
+  sshSessions: number;
+  /** Cumulative oom_kill counter of the kernel (/proc/vmstat); -1 if unknown. */
+  oomKills: number;
 }
 
 export interface RunRecord {

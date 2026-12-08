@@ -1,9 +1,12 @@
 # hatchery-compute
 
-Agents in a drone rent disposable worker machines (Hetzner Cloud) for heavy work —
-builds, test suites, `docker compose`, Postgres stacks — and throw them away
-afterwards. The agent's thinking loop stays in the Claude Code session in the
-drone; only the heavy lifting moves, over SSH. Issue: levino/hatchery#10.
+Each drone gets **one shared work machine** (Hetzner Cloud) for the heavy part of
+its work — dependency installs, builds, test suites, `docker compose`, Postgres
+stacks. All agents of the drone use it, each in its own folder `/work/<agent>`.
+Code is edited in the drone's worktrees; the work machine installs, builds and
+tests. It starts small, is replaced by a bigger one only when it has been at its
+limit for a long time, and is deleted when idle at the end of a paid hour. No warm
+pools, no slots. Issue: levino/hatchery#10.
 
 <figure style={{margin: "1.5rem 0"}}>
   <svg viewBox="0 0 860 335" role="img" aria-label="Architecture: drone, host creds-service, Hetzner" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
@@ -29,7 +32,7 @@ drone; only the heavy lifting moves, over SSH. Issue: levino/hatchery#10.
     <text x="430" y="102" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"policy + ledger + keys"}</text>
     <rect x="340" y="140" width="180" height="46" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
     <text x="430" y="160" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"reaper"}</text>
-    <text x="430" y="176" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"every 5 min"}</text>
+    <text x="430" y="176" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"every 5 min: sample + clean"}</text>
     <rect x="640" y="60" width="180" height="56" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
     <text x="730" y="84" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Hetzner Cloud API"}</text>
     <text x="730" y="102" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"create / list / delete"}</text>
@@ -37,18 +40,18 @@ drone; only the heavy lifting moves, over SSH. Issue: levino/hatchery#10.
     <text x="430" y="234" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"_management.sock"}</text>
     <text x="430" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"hatchery compute (host CLI)"}</text>
     <rect x="640" y="200" width="180" height="56" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
-    <text x="730" y="224" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"worker machines"}</text>
-    <text x="730" y="242" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"root ssh :22, Docker, /work"}</text>
+    <text x="730" y="224" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"work machine (1 per drone)"}</text>
+    <text x="730" y="242" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"root ssh, Docker, /work/<agent>"}</text>
     <line x1="220" y1="88" x2="336" y2="88" markerEnd="url(#arch-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="278" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"compute.sock"}</text>
     <text x="278" y="104" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"HTTP/JSON"}</text>
     <line x1="520" y1="88" x2="636" y2="88" markerEnd="url(#arch-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="578" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"API"}</text>
     <line x1="520" y1="104" x2="636" y2="220" markerEnd="url(#arch-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "4 3"}} />
-    <text x="560" y="200" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"exec, probe,"}</text>
-    <text x="560" y="214" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"rescue (ssh)"}</text>
+    <text x="560" y="200" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"sample, exec,"}</text>
+    <text x="560" y="214" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"probe, rescue (ssh)"}</text>
     <path d="M130,256 L130,305 L730,305 L730,261" markerEnd="url(#arch-arrow)" style={{fill: "none", stroke: "#3b82f6", strokeWidth: 2}} />
-    <text x="430" y="325" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"ssh / git push / docker over ssh (direct, per-machine key)"}</text>
+    <text x="430" y="325" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"git push to /work/<agent>, ssh, docker over ssh (direct, per-machine key)"}</text>
   </svg>
   <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>The drone only talks to its own <code>compute.sock</code>; the host holds the provider token. Code and work traffic go straight from the drone to the machine over SSH — no third party in between.</figcaption>
 </figure>
@@ -60,21 +63,83 @@ drone; only the heavy lifting moves, over SSH. Issue: levino/hatchery#10.
     <tr><th>Where</th><th>Holds</th></tr>
   </thead>
   <tbody>
-    <tr><td>host</td><td>Hetzner token, every per-machine private key, ledger</td></tr>
+    <tr><td>host</td><td>Hetzner token, every per-machine private key, ledger (incl. load samples), rescue bundles</td></tr>
     <tr><td>drone</td><td>per-machine SSH private keys of <em>its own</em> machines (plus, as always, its own GitHub access)</td></tr>
-    <tr><td>worker machine</td><td>only the host-generated public key — no token, no remote, no credential of any kind</td></tr>
+    <tr><td>work machine</td><td>only the host-generated public key — no token, no remote, no credential of any kind</td></tr>
   </tbody>
 </table>
 
 Per-machine keys: each machine gets a fresh ed25519 keypair. The private key goes
 to the drone (it grants access to nothing but that disposable machine) and stays
-on the host for exec and rescue.
+on the host for exec, load samples and rescue.
 
 In the drone, the MCP shim writes each key to `~/.ssh/hatchery-compute/<name>` (0600),
 adds a `Host hc-…` block to `~/.ssh/hatchery-compute/config` and puts
 `Include ~/.ssh/hatchery-compute/config` at the top of `~/.ssh/config`, so `ssh hc-…` and
 `DOCKER_HOST=ssh://hc-…` just work. The private key is stripped from what the model sees.
 Machine names already start with `hc-`, so the alias is the machine name itself.
+
+## One work machine per drone
+
+- **Ownership is the drone.** `create` without `force_new` hands out the drone's
+  current work machine — live, ready, not retiring — with `reused: true` instead of
+  creating one; parallel creates of one drone wait for the same machine. Only if the
+  drone has none is a machine created, of type `type` or, if omitted,
+  `compute.defaultType` (default `cx43`: 8 shared vCPU, 16 GB, about €0.03/h).
+  On reuse `type` and `max_hours` are ignored (the answer says so in `note`).
+- **Per-agent folders.** `/work` is a plain directory. Every agent works in
+  `/work/<agent>`: `hatchery-workdir <agent>` (installed by cloud-init in
+  `/usr/local/bin`) creates it as a git repo with
+  `receive.denyCurrentBranch=updateInstead` and prints the path (idempotent), so
+  `git push hc-…:/work/<agent> HEAD:main` from the drone updates the checkout there.
+  `exec` with `workdir` runs in `/work/<workdir>` and creates it the same way if missing.
+  Machines from before this change still have `/work` itself as a repo; pushing
+  there keeps working and the rescue handles both layouts.
+- **Edit in the drone, build on the machine.** The orchestration host has little disk
+  and CPU (one drone's worktrees once held 170 GB of `target/`, `node_modules` and
+  test-runner temp). The skill's main rule: edit code in the worktree, push the branch,
+  run `pnpm install`, `cargo build` and test suites on the work machine. Artifacts die
+  with the machine; results and commits are fetched back promptly.
+- **Start small, grow on evidence.** The service samples the machine's load; once
+  load5 has been ≥ cores for `upgradeAfterMinutes` (45) or two processes were
+  OOM-killed within an hour, `list` shows `upgradeSuggested` with a reason and a
+  `suggestedType`. Path: `cx43` → `cx53` (16 shared vCPU, 32 GB, about €0.056/h) →
+  `ccx33`/`ccx43` (dedicated vCPU, only if shared CPU is too slow).
+- **`resize`** creates the bigger machine (it becomes the work machine) and marks the
+  old one `retiring`: still reachable, no longer handed out by `create`, deleted by the
+  reaper once idle at the end of its paid hour. Nothing is copied — every agent pushes
+  its branch to the new machine. Old and new together need `maxMachinesPerDrone` ≥ 2
+  (the default); `create` with `force_new` does the same without naming the old machine.
+- **Billing per started hour.** Hetzner bills every started hour, so a machine is never
+  deleted early in its paid hour for being idle: the reaper deletes it when it has been
+  idle for `idleMinutes` (20) **and** at most `hourEndMinutes` (8) of its current paid hour
+  are left. `destroy` still deletes at once, but the tool description and the skill tell
+  agents not to destroy the shared machine unless they are the lead and the work is done.
+
+## Load, billing and idle view
+
+The reaper samples every live, ready machine once per cycle (5 min) over SSH:
+`/proc/loadavg`, `nproc`, `free -m`, established SSH connections on :22, the kernel's
+`oom_kill` counter and the folders in `/work`. The last 24 samples (2 h) are kept in the
+ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machine:
+
+<table>
+  <thead>
+    <tr><th>Field</th><th>Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>cores, load1, load5, load15</code></td><td>from the newest sample (<code>null</code> before the first one, see <code>sampledAt</code>)</td></tr>
+    <tr><td><code>loadAvg60m</code></td><td>mean load5 of the samples of the last 60 min</td></tr>
+    <tr><td><code>atLimitMinutes</code></td><td>how long load5 ≥ cores has held without a break: from the first of the consecutive at-limit samples to the newest, + 5 (load5 covers the 5 min before a sample). 0 if the newest sample is below the limit or older than 15 min; a gap of more than 15 min between samples breaks the streak</td></tr>
+    <tr><td><code>memUsedPct, oomKills60m, sshSessions</code></td><td>memory in use (total − available), OOM kills in the last 60 min, SSH sessions other than the sampler's own</td></tr>
+    <tr><td><code>paidUntil, minutesLeftInPaidHour</code></td><td><code>createdAt</code> + billed (started) hours, and the minutes until then</td></tr>
+    <tr><td><code>idleMinutes</code></td><td>whole minutes since the machine was last <em>busy</em>: a create/exec through the service (start and end of an exec), or a sample with load1 ≥ 0.2 × cores or with an SSH session other than the sampler's (an agent's <code>ssh</code>, a running exec, a <code>DOCKER_HOST=ssh://</code> command). Before the first of those: since <code>readyAt</code></td></tr>
+    <tr><td><code>agents</code></td><td>agents (runs) that got the machine from <code>create</code> or ran <code>exec</code> on it in the last 15 min (name from <code>agent</code>, else the exec <code>workdir</code>, else <code>run-…</code>). Plain <code>ssh</code> from Bash is not attributed</td></tr>
+    <tr><td><code>workDirs</code></td><td>folders in <code>/work</code> at the last sample</td></tr>
+    <tr><td><code>upgradeSuggested, upgradeReason, suggestedType</code></td><td><code>atLimitMinutes ≥ upgradeAfterMinutes</code> or <code>oomKills60m ≥ 2</code>; next type on the path above that is offered</td></tr>
+    <tr><td><code>retiring</code></td><td>replaced by a newer machine; deleted once idle at its hour end</td></tr>
+  </tbody>
+</table>
 
 ## Socket API (`/var/run/hatchery-sockets/compute.sock` in the drone)
 
@@ -97,52 +162,45 @@ Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
   </thead>
   <tbody>
     <tr><td><code>POST /heartbeat</code></td><td>–</td><td><code>{"{ ok }"}</code></td></tr>
-    <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, spentTodayEur, budgetLeftEur }"}</code></td></tr>
+    <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, machines, spentTodayEur, budgetLeftEur }"}</code>; <code>machines</code> = this drone's machines with the load/billing/idle view (no keys)</td></tr>
     <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits }"}</code>. Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
-    <tr><td><code>POST /machines</code></td><td><code>{"{ type, reason, max_hours?, agent? }"}</code></td><td><code>{"{ machine }"}</code> (see below), after it is ready</td></tr>
-    <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, incl. <code>costEur</code> so far</td></tr>
-    <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code></td></tr>
-    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, timeout_sec? }"}</code></td><td><code>{"{ exitCode, stdout, stderr }"}</code> (each capped at 64 KiB, tail kept)</td></tr>
-    <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason? }"}</code></td><td><code>{"{ machine, carriedBranch, oldCostEur }"}</code> new one; work carried over via git (see below). Without the run header the old machine's run is kept</td></tr>
+    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one, else a new one after it is ready</td></tr>
+    <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, work machine first, then retiring ones</td></tr>
+    <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>, deletes at once</td></tr>
+    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec? }"}</code></td><td><code>{"{ exitCode, stdout, stderr }"}</code> (each capped at 64 KiB, tail kept)</td></tr>
+    <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason? }"}</code></td><td><code>{"{ machine, retiring, note }"}</code>: the new work machine; <code>retiring</code> = the drone's machines now retiring. Without the run header the old machine's run is used</td></tr>
   </tbody>
 </table>
 
-`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, costEur }`.
+`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, costEur }`
+plus the fields of the load/billing/idle view above.
 `sshCommand` expects the private key at `keyFile` (`~/.ssh/hatchery-compute/<name>`), where the shim stores it.
-`exec`: `timeout_sec` default 600, max 3600 (400 above); 409 while the machine is not ready.
-
-A new machine starts with an empty git repo in `/work` (branch `main`, unborn) with
-`receive.denyCurrentBranch=updateInstead`. The agent pushes code into it over SSH
-straight from the drone — `git push hc-<name>:/work HEAD:main` updates the checkout
-in `/work` — and fetches results back the same way (`git fetch hc-<name>:/work <branch>`).
-See [Code flow](#code-flow-ssh-only).
-
-`resize`: new machine first; on the old one, uncommitted changes in `/work` are
-committed onto a `hatchery/resize-<ts>` branch, fetched over SSH into a host-side
-scratch repo and pushed to the new machine's `/work`, where it is checked out;
-then the old one is deleted. The new machine gets the old one's agent
-and remaining lifetime (at least 1 h). If the new machine does not come up, or the
-transfer fails, the new one is deleted, the old one is kept and the call fails.
+`exec`: `timeout_sec` default 600, max 3600 (400 above); 409 while the machine is not ready;
+`workdir` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (400 otherwise).
+`resize`: 400 if the machine already has that type; if the new machine does not come up it
+is deleted and nothing retires.
 
 ### MCP tools
 
 The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
 `features/hatchery/hatchery-compute-mcp.mjs`) maps one tool to each endpoint: `host_status`,
-`offers`, `create`, `list`, `exec`, `destroy`, `resize`. It sends `POST /heartbeat` every 60 s. The hatchery feature registers it
-(user scope) and installs the `hatchery-compute` skill in post-start, but only when
-`compute.sock` exists.
+`offers`, `create` (`force_new`), `list`, `exec` (`workdir`), `destroy`, `resize`. It sends
+`POST /heartbeat` every 60 s. The hatchery feature registers it (user scope) and installs the
+`hatchery-compute` skill in post-start, but only when `compute.sock` exists. The `resize` tool
+keeps the old machine's ssh alias (it is retiring, not gone); `list` drops aliases of machines
+that no longer exist.
 
-### create → work → destroy
+### create (or reuse) → work → deleted when idle
 
 <figure style={{margin: "1.5rem 0"}}>
-  <svg viewBox="0 0 860 690" role="img" aria-label="Sequence diagram: create, work, destroy" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
+  <svg viewBox="0 0 860 700" role="img" aria-label="Sequence diagram: create or reuse, work, idle deletion at the end of a paid hour" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
     <defs>
       <marker id="seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
       </marker>
     </defs>
     <rect x="10" y="10" width="120" height="36" rx="6" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
-    <text x="70" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"agent"}</text>
+    <text x="70" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"agents"}</text>
     <rect x="180" y="10" width="120" height="36" rx="6" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
     <text x="240" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"MCP shim"}</text>
     <rect x="380" y="10" width="120" height="36" rx="6" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
@@ -150,56 +208,57 @@ The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
     <rect x="560" y="10" width="120" height="36" rx="6" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
     <text x="620" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Hetzner API"}</text>
     <rect x="720" y="10" width="120" height="36" rx="6" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
-    <text x="780" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"worker"}</text>
-    <line x1="70" y1="46" x2="70" y2="680" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
-    <line x1="240" y1="46" x2="240" y2="680" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
-    <line x1="440" y1="46" x2="440" y2="680" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
-    <line x1="620" y1="46" x2="620" y2="680" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
-    <line x1="780" y1="46" x2="780" y2="680" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <text x="780" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"work machine"}</text>
+    <line x1="70" y1="46" x2="70" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="240" y1="46" x2="240" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="440" y1="46" x2="440" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="620" y1="46" x2="620" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="780" y1="46" x2="780" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
 
     <line x1="70" y1="85" x2="236" y2="85" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="155" y="79" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"create(type, reason)"}</text>
+    <text x="155" y="79" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"list, then create(reason, agent)"}</text>
     <line x1="240" y1="120" x2="436" y2="120" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="340" y="114" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /machines + X-Hatchery-Run"}</text>
-    <rect x="446" y="140" width="300" height="26" rx="4" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
-    <text x="596" y="158" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"limits + budget check (403 if refused)"}</text>
-    <line x1="440" y1="190" x2="616" y2="190" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="530" y="184" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"create server (cloud-init)"}</text>
-    <line x1="440" y1="225" x2="776" y2="225" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="610" y="219" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh readiness probe"}</text>
-    <line x1="440" y1="260" x2="244" y2="260" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
-    <text x="340" y="254" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"{ machine } incl. privateKey"}</text>
-    <rect x="250" y="275" width="300" height="26" rx="4" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
-    <text x="400" y="293" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"key + Host hc-… → ~/.ssh/hatchery-compute"}</text>
-    <line x1="240" y1="325" x2="74" y2="325" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
-    <text x="155" y="319" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"machine, sshAlias (no key)"}</text>
+    <rect x="446" y="134" width="300" height="42" rx="4" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
+    <text x="596" y="151" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"drone has a work machine? → reused: true"}</text>
+    <text x="596" y="168" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"else limits + budget check (403 if refused)"}</text>
+    <line x1="440" y1="200" x2="616" y2="200" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="530" y="194" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"create server (cloud-init)"}</text>
+    <line x1="440" y1="235" x2="776" y2="235" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="610" y="229" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh readiness probe"}</text>
+    <line x1="440" y1="270" x2="244" y2="270" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
+    <text x="340" y="264" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"{ machine, reused } incl. privateKey"}</text>
+    <line x1="240" y1="305" x2="74" y2="305" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
+    <text x="155" y="299" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"machine, sshAlias (no key)"}</text>
 
-    <line x1="10" y1="350" x2="850" y2="350" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
-    <text x="14" y="366" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"WORK"}</text>
-    <line x1="70" y1="390" x2="776" y2="390" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
-    <text x="425" y="384" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"git push hc-…:/work · ssh hc-… '<cmd>' · DOCKER_HOST=ssh://hc-…"}</text>
-    <line x1="240" y1="425" x2="436" y2="425" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="340" y="419" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /heartbeat every 60 s"}</text>
-    <line x1="780" y1="460" x2="74" y2="460" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2, strokeDasharray: "6 4"}} />
-    <text x="425" y="454" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"git fetch / scp results back"}</text>
+    <line x1="10" y1="330" x2="850" y2="330" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
+    <text x="14" y="346" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"WORK (each agent in /work/<agent>)"}</text>
+    <line x1="70" y1="375" x2="776" y2="375" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
+    <text x="425" y="369" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… hatchery-workdir lead · git push hc-…:/work/lead HEAD:main"}</text>
+    <line x1="70" y1="410" x2="776" y2="410" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
+    <text x="425" y="404" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… 'cd /work/lead && pnpm install && pnpm test' · DOCKER_HOST"}</text>
+    <line x1="780" y1="445" x2="74" y2="445" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2, strokeDasharray: "6 4"}} />
+    <text x="425" y="439" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"git fetch hc-…:/work/lead <branch> · scp — promptly"}</text>
+    <line x1="440" y1="480" x2="776" y2="480" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="610" y="474" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"every 5 min: load sample"}</text>
+    <line x1="240" y1="505" x2="436" y2="505" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="340" y="499" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /heartbeat every 60 s"}</text>
 
-    <line x1="10" y1="485" x2="850" y2="485" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
-    <text x="14" y="501" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"DESTROY"}</text>
-    <line x1="70" y1="520" x2="236" y2="520" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="155" y="514" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"destroy(machine)"}</text>
-    <line x1="240" y1="555" x2="436" y2="555" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="340" y="549" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"DELETE /machines/:name"}</text>
-    <line x1="440" y1="590" x2="616" y2="590" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="530" y="584" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"delete server (never stop)"}</text>
-    <line x1="440" y1="625" x2="244" y2="625" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
-    <text x="340" y="619" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"{ ok, costEur }"}</text>
-    <rect x="250" y="640" width="240" height="26" rx="4" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
-    <text x="370" y="658" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"remove key + Host block"}</text>
+    <line x1="10" y1="530" x2="850" y2="530" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
+    <text x="14" y="546" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"IDLE ≥ 20 min AND ≤ 8 min LEFT IN THE PAID HOUR"}</text>
+    <line x1="440" y1="575" x2="776" y2="575" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="610" y="569" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"rescue: bundle only what is new"}</text>
+    <rect x="250" y="585" width="180" height="26" rx="4" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
+    <text x="340" y="603" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"<drone>/rescue/*.bundle"}</text>
+    <line x1="440" y1="635" x2="616" y2="635" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="530" y="629" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"delete server (never stop)"}</text>
+    <rect x="446" y="650" width="300" height="26" rx="4" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
+    <text x="596" y="668" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ledger: destroyReason idle-hour-end"}</text>
   </svg>
-  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>One machine's life. Solid blue arrows are direct SSH traffic from the drone; everything else goes through <code>compute.sock</code>. If the agent never calls destroy, the reaper does it.</figcaption>
+  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>One work machine's life. Solid blue arrows are direct SSH traffic from the drone; everything else goes through <code>compute.sock</code>. Agents do not destroy the shared machine — the reaper deletes it once idle, at the end of a paid hour.</figcaption>
 </figure>
 
-## Limits (enforced in the service, never in the prompt)
+## Limits and configuration (enforced in the service, never in the prompt)
 
 `config.json`:
 
@@ -209,14 +268,20 @@ The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
   "location": "nbg1",
   "image": "docker-ce",
   "hostId": "levin-development",
-  "limits": { "dailyBudgetEur": 20, "maxMachines": 6, "maxMachinesPerDrone": 3,
-              "maxCores": 16, "maxHours": 8, "defaultHours": 2 },
-  "bootTimeoutSec": 600, "runStaleSec": 900, "reapIntervalSec": 300
+  "limits": { "dailyBudgetEur": 20, "maxMachines": 6, "maxMachinesPerDrone": 2,
+              "maxCores": 16, "maxHours": 12, "defaultHours": 10 },
+  "bootTimeoutSec": 600, "runStaleSec": 900, "reapIntervalSec": 300,
+  "defaultType": "cx43", "idleMinutes": 20, "hourEndMinutes": 8,
+  "upgradeAfterMinutes": 45, "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
 }
 ```
 
 All keys except the block itself are optional (defaults shown); numbers must be
-positive, `defaultHours <= maxHours`, `maxMachinesPerDrone <= maxMachines`.
+positive, `defaultHours <= maxHours`, `maxMachinesPerDrone <= maxMachines`,
+`hourEndMinutes < 60`. An older config that sets only `maxHours` (e.g. 8) gets
+`defaultHours = min(10, maxHours)`. `maxMachinesPerDrone` 2 = the work machine plus
+one retiring during a resize. If `hourEndMinutes` is shorter than `reapIntervalSec`,
+the service warns at start: the reaper could then miss the end of a paid hour.
 **Set `hostId`**: it defaults to `HATCHERY_HOST_ID` or `os.hostname()`, and inside the
 creds container that is a container id that changes with every rebuild — the reaper
 would then treat the previous container's machines as another host's and never
@@ -235,13 +300,24 @@ where `reservedLive` is the cost each live machine would still accrue until its
 
 ## Cleanup (reaper, every 5 min inside creds-service; `hatchery compute reap` by hand)
 
-A machine with `hatchery.managed=true` and `hatchery.host=<this host>` is deleted if
+Each cycle first samples every live, ready machine (see above), then judges each
+machine with `hatchery.managed=true` and `hatchery.host=<this host>`. **Hard** rules
+delete at once; **soft** rules only in the last `hourEndMinutes` of the machine's
+current paid hour — deleting earlier would save nothing, the hour is paid anyway:
 
-1. `hatchery.expires` is past,
-2. its drone no longer runs, or its run has had no heartbeat for `runStaleSec`, or
-3. it never became ready within `bootTimeoutSec` (+60 s grace),
-4. it is at the provider but not live in the ledger (foreign/lost, or its record was
+1. *expired* (hard) — `expiresAt` is past or less than `hourEndMinutes` away. This is the
+   hard cap (`max_hours`, default 10, at most 12); deleting a few minutes early means the
+   next hour is never started.
+2. *boot-timeout* (hard) — never became ready within `bootTimeoutSec` (+60 s grace).
+3. *orphaned* (soft) — its drone no longer runs, or no run that created or used the
+   machine (create/exec) had a heartbeat for `runStaleSec`.
+4. *idle-hour-end* (soft) — `idleMinutes ≥ compute.idleMinutes` (20), with a sample not older
+   than max(15 min, 3 × `reapIntervalSec`). An unreachable machine is therefore never
+   deleted as idle; expiry still applies.
+5. *foreign* (hard) — at the provider but not live in the ledger (lost, or its record was
    already closed) and older than `bootTimeoutSec`.
+
+Retiring machines follow the same rules (in practice: idle-hour-end once agents moved).
 
 **The provider project may hold unrelated servers.** Every list and delete — reaper,
 agent `destroy`, `hatchery compute destroy` — goes through one helper that queries with
@@ -252,20 +328,131 @@ whose id is not such a server only closes the record.
 
 Ledger records that are live but no longer at the provider (and older than 2 min)
 are marked destroyed with reason `vanished`. If Docker cannot be asked which drones
-run, rule 2's drone check is skipped for that round instead of deleting everything.
+run, the drone check is skipped for that round instead of deleting everything.
 The reaper first runs 30 s after the service starts, never overlaps itself, and
-logs one line per action.
+logs one line per action. A dry run neither samples nor deletes.
 
-Before deleting a reachable machine with a git repo in `/work`, the reaper commits
-dirty state to `hatchery/rescue-<ts>` and writes a `git bundle` to
-`<socketDir>/<drone>/rescue/<machine>-<ts>.bundle` (visible in the drone at
-`/var/run/hatchery-sockets/rescue/`). Bundle paths are recorded in the machine's
-ledger entry (`rescued`). Restore with `git fetch <bundle> hatchery/rescue-<ts>`.
+### Rescue before delete
+
+Before the reaper deletes a reachable machine, a script on the machine saves what the
+drone does not have yet, per git repo in `/work` (every `/work/<folder>`, and `/work`
+itself on older machines):
+
+1. **Pushed commits** = every commit a `git push` ever set a branch to, read from the
+   branch reflogs (receive-pack logs these updates as `push`; reflogs are on in the
+   non-bare repos, `hatchery-workdir` sets `core.logAllRefUpdates` explicitly). The drone
+   has those commits and everything behind them — it pushed them.
+2. Uncommitted changes and untracked files are committed onto `hatchery/rescue-<ts>`,
+   branched from HEAD.
+3. Every local branch with commits outside the pushed set goes into one bundle,
+   `git bundle create <f> <branches> --not <pushed commits>`. That covers the rescue
+   branch, but also commits an agent made on the machine on `main` or any other branch
+   — a branch tip that was pushed is excluded, a commit made on top of it is not.
+   A repo with nothing new gets no bundle.
+
+Why the reflog and not "all other refs": excluding everything reachable from `main`
+would drop commits made on the machine onto `main`. The reflog records exactly what came
+in by push, so the bundle's prerequisites are always commits the drone has. (A real
+test before this change produced a 598 MB bundle with the whole history for a one-line
+change.) Limits: a pushed branch the drone later deleted *and* garbage-collected would
+make `git fetch` report a missing prerequisite; deleting a branch on the machine drops its
+reflog, which only makes the bundle bigger, never incomplete.
+
+The bundles are streamed to the host over SSH (`cat` → file, binary-safe) as
+`<socketDir>/<drone>/rescue/<machine>-<folder>-<ts>.bundle` (visible in the drone at
+`/var/run/hatchery-sockets/rescue/`), and the files and the `rescue/` directory are
+chowned to the owner (uid/gid) of `<socketDir>/<drone>` — the creds container runs as
+root, the drone user must be able to read and delete them. Paths are recorded in the
+machine's ledger entry (`rescued`). Restore in the repo the work was pushed from:
+
+```bash
+git fetch /var/run/hatchery-sockets/rescue/<file>.bundle 'refs/heads/*:refs/remotes/rescue/*'
+```
+
 An unreachable machine (5 s connect timeout) is deleted without rescue.
+
+**Retention**: every cycle the reaper deletes bundles older than `rescueRetentionDays`
+(7) and then, per drone, the oldest bundles until the drone's total fits
+`rescueMaxMbPerDrone` (2048 MB). Only `*.bundle` files directly in `<drone>/rescue/`.
+
+<figure style={{margin: "1.5rem 0"}}>
+  <svg viewBox="0 0 780 560" role="img" aria-label="Reaper decision flow" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
+    <defs>
+      <marker id="reap-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
+      </marker>
+    </defs>
+    <rect x="40" y="10" width="340" height="40" rx="20" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
+    <text x="210" y="35" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"every 5 min · or by hand: hatchery compute reap"}</text>
+    <line x1="210" y1="50" x2="210" y2="71" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <rect x="40" y="74" width="340" height="40" rx="6" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
+    <text x="210" y="91" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"sample each live machine over ssh"}</text>
+    <text x="210" y="106" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"(load, cores, mem, ssh sessions, OOM, /work)"}</text>
+    <line x1="210" y1="114" x2="210" y2="135" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+
+    <rect x="40" y="138" width="340" height="40" rx="6" style={{fill: "rgba(220,38,38,0.08)", stroke: "#dc2626", strokeDasharray: "5 3"}} />
+    <text x="210" y="155" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"hard · expires within 8 min, never ready,"}</text>
+    <text x="210" y="170" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"or not live in the ledger (foreign)?"}</text>
+    <line x1="210" y1="178" x2="210" y2="199" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="218" y="193" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
+    <rect x="40" y="202" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
+    <text x="210" y="219" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"≤ 8 min left in the current"}</text>
+    <text x="210" y="234" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"paid hour?"}</text>
+    <line x1="210" y1="242" x2="210" y2="263" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="218" y="257" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
+    <rect x="40" y="266" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
+    <text x="210" y="283" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"soft · drone gone, or no run that used"}</text>
+    <text x="210" y="298" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"it is alive (orphaned)?"}</text>
+    <line x1="210" y1="306" x2="210" y2="327" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="218" y="321" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
+    <rect x="40" y="330" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
+    <text x="210" y="347" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"soft · idle ≥ 20 min, fresh sample"}</text>
+    <text x="210" y="362" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"(idle-hour-end)?"}</text>
+    <line x1="210" y1="370" x2="210" y2="411" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="218" y="395" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
+    <path d="M40,222 L18,222 L18,432 L106,432" markerEnd="url(#reap-arrow)" style={{fill: "none", stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="22" y="252" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
+    <rect x="110" y="414" width="200" height="36" rx="18" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
+    <text x="210" y="437" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"keep (its hour is paid anyway)"}</text>
+
+    <line x1="380" y1="158" x2="420" y2="158" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
+    <line x1="380" y1="286" x2="420" y2="286" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
+    <line x1="380" y1="350" x2="420" y2="350" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
+    <line x1="420" y1="158" x2="420" y2="350" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
+    <text x="392" y="152" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
+    <line x1="420" y1="168" x2="456" y2="168" markerEnd="url(#reap-arrow)" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
+
+    <rect x="460" y="138" width="280" height="56" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
+    <text x="600" y="162" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"reachable over ssh, in the ledger?"}</text>
+    <text x="600" y="178" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"(5 s connect timeout)"}</text>
+    <line x1="600" y1="194" x2="600" y2="221" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="608" y="212" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
+    <rect x="460" y="224" width="280" height="88" rx="6" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
+    <text x="600" y="245" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"rescue per repo in /work: commit dirty"}</text>
+    <text x="600" y="262" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"state, bundle branches --not pushed,"}</text>
+    <text x="600" y="279" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"stream to <drone>/rescue/, chown"}</text>
+    <text x="600" y="296" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"to the drone dir's owner"}</text>
+    <line x1="600" y1="312" x2="600" y2="339" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <path d="M740,166 L765,166 L765,362 L744,362" markerEnd="url(#reap-arrow)" style={{fill: "none", stroke: "#7c8794", strokeWidth: 1.5}} />
+    <text x="748" y="160" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
+    <rect x="460" y="342" width="280" height="40" rx="6" style={{fill: "rgba(220,38,38,0.10)", stroke: "#dc2626"}} />
+    <text x="600" y="367" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"delete server (never stop)"}</text>
+    <line x1="600" y1="382" x2="600" y2="407" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
+    <rect x="460" y="410" width="280" height="36" rx="6" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
+    <text x="600" y="433" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ledger: destroyedAt + destroyReason"}</text>
+
+    <line x1="40" y1="480" x2="740" y2="480" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
+    <rect x="40" y="496" width="700" height="40" rx="6" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
+    <text x="390" y="513" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"then: prune runs; delete rescue bundles older than 7 days,"}</text>
+    <text x="390" y="528" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"then the oldest per drone until it fits 2 GB"}</text>
+  </svg>
+  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Reaper decision per machine. Hard rules delete at once; soft rules wait for the last 8 minutes of the paid hour. Destroy reasons: <code>expired</code>, <code>boot-timeout</code>, <code>orphaned</code>, <code>idle-hour-end</code> (plus <code>foreign</code> and <code>vanished</code>).</figcaption>
+</figure>
 
 ### CLI
 
 `hatchery compute list [--all]`, `status`, `reap [--dry-run]`, `destroy <name>`.
+`list` shows per live machine whether it is retiring, its load5 and idle minutes.
 The ledger and keys under `<socketDir>/_compute` belong to the creds container
 (root, mode 0700/0600), so the CLI never reads them: it is a thin client of the
 creds-service **management socket** `<socketDir>/_management.sock` (0666, in the
@@ -278,8 +465,8 @@ drones cannot reach it). The service is the only process that writes the ledger.
   </thead>
   <tbody>
     <tr><td><code>GET /compute/status</code></td><td>–</td><td><code>{"{ spentTodayEur, budgetLeftEur, dailyBudgetEur, limits, liveMachines, hostId, location, image }"}</code></td></tr>
-    <tr><td><code>GET /compute/machines</code></td><td><code>?all=1</code> includes destroyed</td><td><code>{"{ machines: AdminRow[] }"}</code>, ledger + provider (<code>state</code>: live, destroyed, missing, foreign)</td></tr>
-    <tr><td><code>POST /compute/reap</code></td><td><code>{"{ dryRun? }"}</code></td><td>reap report (409 while the timer's reap runs)</td></tr>
+    <tr><td><code>GET /compute/machines</code></td><td><code>?all=1</code> includes destroyed</td><td><code>{"{ machines: AdminRow[] }"}</code>, ledger + provider (<code>state</code>: live, destroyed, missing, foreign; live rows also <code>retiring, idleMinutes, load5</code>)</td></tr>
+    <tr><td><code>POST /compute/reap</code></td><td><code>{"{ dryRun? }"}</code></td><td>reap report <code>{"{ dryRun, checked, sampled, actions, pruned }"}</code> (409 while the timer's reap runs)</td></tr>
     <tr><td><code>DELETE /compute/machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>; any machine of this host, by name or provider id (reason <code>manual</code>)</td></tr>
   </tbody>
 </table>
@@ -289,99 +476,39 @@ not running the CLI says so instead of a raw socket error.
 
 Machines are **deleted, never stopped** — stopped Hetzner servers are still billed.
 
-<figure style={{margin: "1.5rem 0"}}>
-  <svg viewBox="0 0 780 470" role="img" aria-label="Reaper decision flow" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
-    <defs>
-      <marker id="reap-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
-      </marker>
-    </defs>
-    <rect x="40" y="10" width="340" height="40" rx="20" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
-    <text x="210" y="35" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"every 5 min · or by hand: hatchery compute reap"}</text>
-    <line x1="210" y1="50" x2="210" y2="71" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <rect x="40" y="74" width="340" height="40" rx="6" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
-    <text x="210" y="91" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"for each provider machine with"}</text>
-    <text x="210" y="106" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"hatchery.managed=true, hatchery.host=<this host>"}</text>
-    <line x1="210" y1="114" x2="210" y2="135" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-
-    <rect x="40" y="138" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="210" y="163" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"1 · hatchery.expires in the past?"}</text>
-    <line x1="210" y1="178" x2="210" y2="199" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="218" y="193" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
-    <rect x="40" y="202" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="210" y="219" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"2 · drone gone, or its run without"}</text>
-    <text x="210" y="234" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"heartbeat for runStaleSec?"}</text>
-    <line x1="210" y1="242" x2="210" y2="263" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="218" y="257" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
-    <rect x="40" y="266" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="210" y="291" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"3 · not ready within bootTimeoutSec?"}</text>
-    <line x1="210" y1="306" x2="210" y2="327" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="218" y="321" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
-    <rect x="40" y="330" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="210" y="347" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"4 · not in the ledger and"}</text>
-    <text x="210" y="362" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"older than bootTimeoutSec?"}</text>
-    <line x1="210" y1="370" x2="210" y2="391" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="218" y="385" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
-    <rect x="110" y="394" width="200" height="36" rx="18" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
-    <text x="210" y="417" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"keep"}</text>
-
-    <line x1="380" y1="158" x2="420" y2="158" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-    <line x1="380" y1="222" x2="420" y2="222" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-    <line x1="380" y1="286" x2="420" y2="286" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-    <line x1="380" y1="350" x2="420" y2="350" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-    <line x1="420" y1="158" x2="420" y2="350" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-    <text x="392" y="152" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
-    <line x1="420" y1="168" x2="456" y2="168" markerEnd="url(#reap-arrow)" style={{stroke: "#dc2626", strokeWidth: 1.5}} />
-
-    <rect x="460" y="138" width="280" height="56" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="600" y="162" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"reachable over ssh and"}</text>
-    <text x="600" y="178" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"/work is a git repo?"}</text>
-    <line x1="600" y1="194" x2="600" y2="221" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="608" y="212" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
-    <rect x="460" y="224" width="280" height="72" rx="6" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
-    <text x="600" y="245" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"rescue: commit to hatchery/rescue-<ts>,"}</text>
-    <text x="600" y="262" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"fetch over ssh, git bundle →"}</text>
-    <text x="600" y="279" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"<socketDir>/<drone>/rescue/"}</text>
-    <line x1="600" y1="296" x2="600" y2="323" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <path d="M740,166 L765,166 L765,346 L744,346" markerEnd="url(#reap-arrow)" style={{fill: "none", stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="748" y="160" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
-    <rect x="460" y="326" width="280" height="40" rx="6" style={{fill: "rgba(220,38,38,0.10)", stroke: "#dc2626"}} />
-    <text x="600" y="351" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"delete server (never stop)"}</text>
-    <line x1="600" y1="366" x2="600" y2="391" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <rect x="460" y="394" width="280" height="36" rx="6" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
-    <text x="600" y="417" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ledger: destroyedAt + destroyReason"}</text>
-  </svg>
-  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Reaper decision per machine. Any of the four checks firing leads to rescue (if possible) and deletion; destroy reasons are <code>expired</code>, <code>orphaned</code>, <code>boot-timeout</code>.</figcaption>
-</figure>
-
 ## Code flow (SSH only)
 
-1. Sub-agents work in their own worktrees of the drone's repo. If one needs a machine
-   for its own tests, it pushes its branch there: `git push hc-<name>:/work HEAD:main`.
-2. Results come back the same way: `git fetch hc-<name>:/work <branch>` (or `scp` for
-   files). Then `destroy`.
+1. Agents edit in their own worktrees of the drone's repo and push their branch to the
+   shared machine: `git push hc-<name>:/work/<agent> HEAD:main` (after
+   `ssh hc-<name> hatchery-workdir <agent>` once). Installs, builds and tests run there.
+2. Results come back the same way, promptly: `git fetch hc-<name>:/work/<agent> <branch>`
+   (or `scp` for files).
 3. The lead merges the sub-agent branches **locally** — they already live in the same
-   repo — and runs the full suite once on one big machine.
+   repo — and runs the full suite once in `/work/lead`.
 4. The lead opens **one** PR on GitHub with the drone's normal credentials.
 
-Worker machines never talk to GitHub and hold no credential besides their own
+Work machines never talk to GitHub and hold no credential besides their own
 host key; they only ever receive pushes from the drone.
 
 ### Why no intermediate repo
 
 All worktrees of a drone share one git repository, so every sub-agent's branch is
 already where the lead merges — there is nothing to synchronise through a hosted
-remote. The machine is reached over SSH anyway (for `exec`, Docker and rescue), so
-`git push`/`git fetch` over that same channel is enough. A hosted scratch repo would
-add a third party that holds the code and one more credential to mint, scope, store
-and expire, for no capability the SSH path lacks. If a machine dies with unsaved
-work, the reaper's rescue bundle on the host is the safety net.
+remote. The machine is reached over SSH anyway (for `exec`, Docker, samples and
+rescue), so `git push`/`git fetch` over that same channel is enough. A hosted scratch
+repo would add a third party that holds the code and one more credential to mint,
+scope, store and expire, for no capability the SSH path lacks. If a machine dies with
+unsaved work, the reaper's rescue bundle on the host is the safety net.
 
 ## Worker image
 
 cloud-init sets `chpasswd: { expire: false }`: Hetzner gives root an expired password
 when a server is created without provider `ssh_keys`, and sshd would then refuse every
-non-interactive command ("Your password has expired").
+non-interactive command ("Your password has expired"). It writes
+`/usr/local/bin/hatchery-workdir`, creates `/work` and touches the ready marker only
+once git, `/work` and the helper are in place. The load sample needs `procps` (`free`)
+and `iproute2` (`ss`); without `ss` the SSH-session count is unknown and only load
+counts as busy.
 
 `images/worker/` — Packer template for a Hetzner snapshot with Docker, git,
 devcontainer CLI and pre-pulled base images. Without a snapshot the service uses

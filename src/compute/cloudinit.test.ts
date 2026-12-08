@@ -1,10 +1,11 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rescueScript, workerUserData } from "./cloudinit.ts";
+import { randomBytes } from "node:crypto";
+import { rescueScript, workdirHelperScript, workerUserData } from "./cloudinit.ts";
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7s0p4xQ+3D5Lbq9zH0mJ7c2mNfWcN1Zr8bTj6aE1F hatchery-compute-hc-x";
 
@@ -86,6 +87,7 @@ describe("workerUserData", () => {
     assert.deepEqual(d.users, [{ name: "root", lock_passwd: true, ssh_authorized_keys: [KEY] }]);
     assert.deepEqual(d.write_files, [
       { path: "/var/lib/hatchery/host-id", permissions: "0644", content: "levin-development\n" },
+      { path: "/usr/local/bin/hatchery-workdir", permissions: "0755", content: workdirHelperScript() },
     ]);
     const runcmd = d.runcmd as string[];
     assert.ok(Array.isArray(runcmd));
@@ -95,8 +97,10 @@ describe("workerUserData", () => {
     assert.ok(runcmd.includes("git config --system safe.directory '*'"));
     assert.ok(runcmd.includes("git config --system user.name hatchery-worker"));
     assert.ok(runcmd.includes("git config --system user.email worker@hatchery.invalid"));
-    assert.ok(all.includes("git init -q -b main /work"));
-    assert.ok(all.includes("receive.denyCurrentBranch updateInstead"));
+    // /work is a plain directory; agents get /work/<agent> repos from hatchery-workdir
+    assert.ok(runcmd.includes("mkdir -p /work"));
+    assert.ok(!all.includes("git init"));
+    assert.match(runcmd.at(-1)!, /\[ -x \/usr\/local\/bin\/hatchery-workdir \]/);
     assert.ok(all.includes("systemctl enable --now docker || true"));
     assert.match(runcmd.at(-1)!, /touch \/var\/lib\/hatchery\/ready/);
     // nothing installed through cloud-init's packages module (would force apt on snapshots)
@@ -146,6 +150,38 @@ const runSh = (script: string, env: Record<string, string> = {}): { stdout: stri
   }
 };
 
+describe("hatchery-workdir", () => {
+  let root: string;
+  before(() => {
+    root = mkdtempSync(join(tmpdir(), "hc-wd-"));
+  });
+  after(() => rmSync(root, { recursive: true, force: true }));
+
+  test("creates /work/<name> as a push target, idempotent, rejects bad names", () => {
+    const helper = join(root, "hatchery-workdir");
+    writeFileSync(helper, workdirHelperScript(join(root, "work")), { mode: 0o755 });
+    const out = execFileSync(helper, ["lead"], { encoding: "utf8" });
+    const d = join(root, "work", "lead");
+    assert.equal(out, `${d}\n`);
+    assert.equal(git(d, "config", "receive.denyCurrentBranch").trim(), "updateInstead");
+    writeFileSync(join(d, "keep"), "x");
+    assert.equal(execFileSync(helper, ["lead"], { encoding: "utf8" }), `${d}\n`);
+    assert.equal(readFileSync(join(d, "keep"), "utf8"), "x");
+    for (const bad of ["", "../x", ".git", "a/b", "a b", "x".repeat(65)]) {
+      assert.throws(() => execFileSync(helper, [bad], { stdio: "pipe" }), Error, bad);
+    }
+    // a push from a drone clone updates the checkout
+    const drone = join(root, "drone");
+    execFileSync("git", ["init", "-q", "-b", "main", drone]);
+    writeFileSync(join(drone, "f"), "1");
+    git(drone, "add", "f");
+    git(drone, "commit", "-q", "-m", "c");
+    rmSync(join(d, "keep"));
+    git(drone, "push", "-q", d, "HEAD:main");
+    assert.equal(readFileSync(join(d, "f"), "utf8"), "1");
+  });
+});
+
 describe("rescueScript", () => {
   let root: string;
   before(() => {
@@ -153,68 +189,116 @@ describe("rescueScript", () => {
   });
   after(() => rmSync(root, { recursive: true, force: true }));
   let n = 0;
-  const fresh = (): string => {
-    const w = join(root, `w${n++}`);
-    execFileSync("git", ["init", "-q", "-b", "main", w]);
-    return w;
+  /** A machine: /work with folders made by hatchery-workdir, plus an output dir. */
+  const machine = (...folders: string[]) => {
+    const base = join(root, `m${n++}`);
+    const work = join(base, "work");
+    const out = join(base, "out");
+    mkdirSync(work, { recursive: true });
+    const helper = join(base, "hatchery-workdir");
+    writeFileSync(helper, workdirHelperScript(work), { mode: 0o755 });
+    for (const f of folders) execFileSync(helper, [f]);
+    return { work, out, dir: (f: string) => join(work, f) };
+  };
+  const bundles = (stdout: string) =>
+    stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => {
+        const m = l.match(/^bundle (\S+) (.+)$/);
+        assert.ok(m, `unexpected output line ${JSON.stringify(l)}`);
+        return { path: m[1], label: m[2] };
+      });
+  /** A drone repo with ~2 MB of incompressible history, pushed to `target`. */
+  const droneRepo = (target: string) => {
+    const d = join(root, `drone${n++}`);
+    execFileSync("git", ["init", "-q", "-b", "main", d]);
+    for (let i = 0; i < 4; i++) {
+      writeFileSync(join(d, `blob${i}.bin`), randomBytes(512 * 1024));
+      git(d, "add", "-A");
+      git(d, "commit", "-q", "-m", `history ${i}`);
+    }
+    git(d, "push", "-q", target, "HEAD:main");
+    return d;
   };
 
   test("validates ts", () => {
     for (const ts of ["", "a b", "../x", "a..b", "-x", "a;b"]) assert.throws(() => rescueScript(ts), /timestamp/, ts);
   });
 
-  test("no /work repo: nothing, exit 0", () => {
-    const r = runSh(rescueScript("t1", join(root, "missing")));
-    assert.deepEqual(r, { stdout: "", status: 0 });
+  test("no /work, or only empty/clean folders: nothing, exit 0", () => {
+    assert.deepEqual(runSh(rescueScript("t1", join(root, "missing"), join(root, "o"))), { stdout: "", status: 0 });
+    const m = machine("a", "b");
+    mkdirSync(join(m.work, "plain-dir"));
+    assert.deepEqual(runSh(rescueScript("t1", m.work, m.out)), { stdout: "", status: 0 });
   });
 
-  test("empty repo without changes: nothing", () => {
-    assert.deepEqual(runSh(rescueScript("t1", fresh())), { stdout: "", status: 0 });
+  test("pushed and untouched: nothing to save", () => {
+    const m = machine("lead");
+    droneRepo(m.dir("lead"));
+    assert.deepEqual(runSh(rescueScript("t2", m.work, m.out)), { stdout: "", status: 0 });
   });
 
-  test("empty repo with files: first commit on rescue branch", () => {
-    const w = fresh();
-    writeFileSync(join(w, "a.txt"), "hello");
-    const r = runSh(rescueScript("20261208T1200Z", w));
-    assert.deepEqual(r, { stdout: "hatchery/rescue-20261208T1200Z\n", status: 0 });
-    assert.equal(git(w, "log", "-1", "--format=%s", "hatchery/rescue-20261208T1200Z").trim(), "hatchery rescue 20261208T1200Z");
-    assert.equal(git(w, "show", "hatchery/rescue-20261208T1200Z:a.txt"), "hello");
+  test("only what the drone does not have: machine commits + dirty state, small, fetchable into the drone repo", () => {
+    const m = machine("lead");
+    const lead = m.dir("lead");
+    const drone = droneRepo(lead);
+    const droneHead = git(drone, "rev-parse", "HEAD").trim();
+    // on the machine: a commit on main, a feature branch, then uncommitted + untracked changes
+    writeFileSync(join(lead, "made-on-machine.txt"), "m1");
+    git(lead, "add", "-A");
+    git(lead, "commit", "-q", "-m", "commit on the machine's main");
+    const machineMain = git(lead, "rev-parse", "HEAD").trim();
+    git(lead, "checkout", "-q", "-b", "feat");
+    writeFileSync(join(lead, "feat.txt"), "f");
+    git(lead, "add", "-A");
+    git(lead, "commit", "-q", "-m", "feat");
+    writeFileSync(join(lead, "feat.txt"), "f-dirty");
+    writeFileSync(join(lead, "untracked.txt"), "u");
+
+    const r = runSh(rescueScript("t3", m.work, m.out));
+    assert.equal(r.status, 0);
+    const [b, ...rest] = bundles(r.stdout);
+    assert.deepEqual(rest, []);
+    assert.equal(b.label, "lead");
+    assert.equal(b.path, join(m.out, "1.bundle"));
+    // the 2 MB of pushed history is not in it
+    assert.ok(statSync(b.path).size < 20_000, `bundle is ${statSync(b.path).size} bytes`);
+    const heads = execFileSync("git", ["bundle", "list-heads", b.path], { encoding: "utf8" });
+    assert.match(heads, new RegExp(`${machineMain} refs/heads/main`));
+    assert.match(heads, /refs\/heads\/hatchery\/rescue-t3/);
+    assert.match(heads, /refs\/heads\/feat\n/);
+
+    git(drone, "fetch", "-q", b.path, "refs/heads/*:refs/remotes/rescue/*");
+    assert.equal(git(drone, "rev-parse", "rescue/main~1").trim(), droneHead);
+    assert.equal(git(drone, "show", "rescue/main:made-on-machine.txt"), "m1");
+    assert.equal(git(drone, "show", "rescue/hatchery/rescue-t3:feat.txt"), "f-dirty");
+    assert.equal(git(drone, "show", "rescue/hatchery/rescue-t3:untracked.txt"), "u");
+    assert.equal(git(drone, "log", "-1", "--format=%s", "rescue/hatchery/rescue-t3").trim(), "hatchery rescue t3");
   });
 
-  test("dirty repo with history: branch from HEAD, includes untracked and deletions", () => {
-    const w = fresh();
-    writeFileSync(join(w, "keep.txt"), "1");
-    writeFileSync(join(w, "gone.txt"), "x");
-    git(w, "add", "-A");
-    git(w, "commit", "-q", "-m", "base");
-    const base = git(w, "rev-parse", "HEAD").trim();
-    writeFileSync(join(w, "keep.txt"), "2");
-    writeFileSync(join(w, "new.txt"), "n");
-    rmSync(join(w, "gone.txt"));
-    const r = runSh(rescueScript("t2", w));
-    assert.deepEqual(r, { stdout: "hatchery/rescue-t2\n", status: 0 });
-    assert.equal(git(w, "rev-parse", "hatchery/rescue-t2~1").trim(), base);
-    assert.equal(git(w, "ls-tree", "--name-only", "hatchery/rescue-t2").split("\n").filter(Boolean).sort().join(","), "keep.txt,new.txt");
-    assert.equal(git(w, "status", "--porcelain"), "");
-  });
-
-  test("clean, HEAD already on a remote-tracking ref: nothing", () => {
-    const w = fresh();
-    writeFileSync(join(w, "a"), "a");
-    git(w, "add", "-A");
-    git(w, "commit", "-q", "-m", "c");
-    git(w, "update-ref", "refs/remotes/origin/main", "HEAD");
-    assert.deepEqual(runSh(rescueScript("t3", w)), { stdout: "", status: 0 });
-  });
-
-  test("clean but with local-only commits: branch at HEAD", () => {
-    const w = fresh();
-    writeFileSync(join(w, "a"), "a");
-    git(w, "add", "-A");
-    git(w, "commit", "-q", "-m", "local");
-    const head = git(w, "rev-parse", "HEAD").trim();
-    assert.deepEqual(runSh(rescueScript("t4", w)), { stdout: "hatchery/rescue-t4\n", status: 0 });
-    assert.equal(git(w, "rev-parse", "hatchery/rescue-t4").trim(), head);
+  test("one bundle per folder; old layout with /work itself a repo; a never-pushed repo is bundled whole", () => {
+    const m = machine("a", "b", "clean");
+    execFileSync("git", ["init", "-q", "-b", "main", m.work]); // old machines: /work is a repo
+    writeFileSync(join(m.work, "top.txt"), "t");
+    writeFileSync(join(m.dir("a"), "x"), "a"); // a: files only, no commit yet
+    droneRepo(m.dir("b"));
+    writeFileSync(join(m.dir("b"), "y"), "b");
+    const r = runSh(rescueScript("t4", m.work, m.out));
+    assert.equal(r.status, 0);
+    const bs = bundles(r.stdout);
+    assert.deepEqual(bs.map((x) => x.label), ["work", "a", "b"]);
+    assert.equal(new Set(bs.map((x) => x.path)).size, 3);
+    const fetchInto = (bundle: string) => {
+      const d = join(root, `restore${n++}`);
+      execFileSync("git", ["init", "-q", d]);
+      git(d, "fetch", "-q", bundle, "refs/heads/*:refs/remotes/rescue/*");
+      return d;
+    };
+    assert.equal(git(fetchInto(bs[0].path), "show", "rescue/hatchery/rescue-t4:top.txt"), "t");
+    assert.equal(git(fetchInto(bs[1].path), "show", "rescue/hatchery/rescue-t4:x"), "a");
+    // b's bundle needs the pushed history as prerequisite: an empty repo cannot take it
+    assert.throws(() => fetchInto(bs[2].path));
   });
 
   test("script is valid sh", () => {

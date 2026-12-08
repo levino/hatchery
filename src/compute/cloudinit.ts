@@ -1,7 +1,12 @@
 /**
  * cloud-init user-data for worker machines, plus the shell scripts the service
- * runs on them over SSH (rescue /work before delete). Code reaches /work by a
- * plain `git push` over SSH from the drone (receive.denyCurrentBranch=updateInstead).
+ * runs on them over SSH (load sample, rescue before delete).
+ *
+ * /work is a plain directory; every agent works in its own /work/<agent>, made
+ * a git repo by `hatchery-workdir <agent>` (receive.denyCurrentBranch=updateInstead),
+ * so a plain `git push <alias>:/work/<agent> HEAD:main` from the drone updates
+ * the checkout there. An older machine may still have /work itself as a repo;
+ * the rescue script handles both.
  *
  * The YAML is emitted by hand: every scalar is a JSON string, and JSON strings
  * are valid YAML double-quoted scalars, so no value can break the structure.
@@ -17,6 +22,11 @@ const TS_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const FAILED_MARKER = "/var/lib/hatchery/failed";
 export const HOST_ID_FILE = "/var/lib/hatchery/host-id";
 export const WORK_DIR = "/work";
+export const WORKDIR_HELPER = "/usr/local/bin/hatchery-workdir";
+/** Where the rescue script writes bundles on the machine. */
+export const RESCUE_OUT_DIR = "/var/lib/hatchery/rescue";
+/** Agent folder names: what exec's `workdir` and hatchery-workdir accept. */
+export const WORKDIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const q = (s: string): string => JSON.stringify(s);
 
@@ -26,6 +36,30 @@ function validatePublicKey(publicKey: string): string {
     throw new Error("cloudinit: publicKey must be a single `ssh-ed25519 <base64> [comment]` line");
   }
   return k;
+}
+
+/**
+ * `hatchery-workdir <name>`: creates <workDir>/<name> as a git repo whose
+ * checked-out branch accepts pushes (updateInstead) and prints its path.
+ * Idempotent: an existing folder/repo is kept, only the config is (re)set.
+ */
+export function workdirHelperScript(workDir: string = WORK_DIR): string {
+  return [
+    "#!/bin/sh",
+    "# hatchery-workdir <name>: /work/<name> as a git repo that accepts pushes into its checkout.",
+    "set -eu",
+    'n="${1:-}"',
+    'case "$n" in ""|.*|*[!A-Za-z0-9._-]*) echo "usage: hatchery-workdir <name>  (name: [A-Za-z0-9._-], max 64, not starting with .)" >&2; exit 2;; esac',
+    '[ ${#n} -le 64 ] || { echo "hatchery-workdir: name too long (max 64)" >&2; exit 2; }',
+    `d=${shellQuote(workDir)}/"$n"`,
+    'mkdir -p "$d"',
+    '[ -e "$d/.git" ] || git init -q -b main "$d"',
+    'git -C "$d" config receive.denyCurrentBranch updateInstead',
+    // Reflogs are on by default in non-bare repos; the rescue script relies on them.
+    'git -C "$d" config core.logAllRefUpdates true',
+    'echo "$d"',
+    "",
+  ].join("\n");
 }
 
 /**
@@ -58,11 +92,10 @@ export function workerUserData(opts: { publicKey: string; hostId: string; extraP
     "git config --system user.name hatchery-worker",
     "git config --system user.email worker@hatchery.invalid",
     "git config --system safe.directory '*'",
-    `[ -d ${WORK_DIR}/.git ] || git init -q -b main ${WORK_DIR}`,
-    `git -C ${WORK_DIR} config receive.denyCurrentBranch updateInstead`,
+    `mkdir -p ${WORK_DIR}`,
     "if command -v docker >/dev/null 2>&1; then systemctl enable --now docker || true; fi",
-    `if command -v git >/dev/null 2>&1 && [ -d ${WORK_DIR}/.git ]; then touch ${READY_MARKER}; ` +
-      `else echo "git missing or ${WORK_DIR} not initialised" > ${FAILED_MARKER}; fi`,
+    `if command -v git >/dev/null 2>&1 && [ -d ${WORK_DIR} ] && [ -x ${WORKDIR_HELPER} ]; then touch ${READY_MARKER}; ` +
+      `else echo "git missing, ${WORK_DIR} or ${WORKDIR_HELPER} not set up" > ${FAILED_MARKER}; fi`,
   ];
 
   const lines = [
@@ -86,6 +119,9 @@ export function workerUserData(opts: { publicKey: string; hostId: string; extraP
     `  - path: ${q(HOST_ID_FILE)}`,
     `    permissions: ${q("0644")}`,
     `    content: ${q(opts.hostId + "\n")}`,
+    `  - path: ${q(WORKDIR_HELPER)}`,
+    `    permissions: ${q("0755")}`,
+    `    content: ${q(workdirHelperScript())}`,
     "runcmd:",
     ...runcmd.map((c) => `  - ${q(c)}`),
     "",
@@ -94,39 +130,81 @@ export function workerUserData(opts: { publicKey: string; hostId: string; extraP
 }
 
 /**
- * Script run on a machine before it is deleted. If /work holds anything not
- * already on a remote-tracking ref (uncommitted changes, untracked files, or
- * local commits), it commits everything onto `hatchery/rescue-<ts>` (created
- * from HEAD, or as the first commit of an empty repo) and prints that branch
- * name as the only stdout line. Prints nothing if there is nothing to save.
- * Always exits 0; diagnostics go to stderr. `workDir` exists for tests.
+ * Load sample, run by the reaper every cycle. One `key values...` line each:
+ *   load <1> <5> <15> | cores <n> | mem <totalMB> <availableMB> |
+ *   ssh <established :22 connections, incl. this one> | oom <kernel oom_kill counter> |
+ *   work <folder>   (one per directory in /work)
+ * Parsed by parseSample() in load.ts; missing lines mean "unknown".
  */
-export function rescueScript(ts: string, workDir: string = WORK_DIR): string {
+export const SAMPLE_SCRIPT = [
+  'read l1 l5 l15 _ < /proc/loadavg && echo "load $l1 $l5 $l15"',
+  'echo "cores $(nproc)"',
+  "free -m | awk '/^Mem:/{print \"mem\", $2, $7}'",
+  "if command -v ss >/dev/null 2>&1; then echo \"ssh $(ss -tn state established '( sport = :22 )' | tail -n +2 | wc -l)\"; fi",
+  "awk '$1==\"oom_kill\"{print \"oom\", $2}' /proc/vmstat 2>/dev/null",
+  `[ -d ${WORK_DIR} ] && find ${WORK_DIR} -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf 'work %f\\n' 2>/dev/null`,
+  "exit 0",
+].join("\n");
+
+/**
+ * Script run on a machine before it is deleted. For every git repo in /work
+ * (each /work/<folder>, and /work itself on older machines):
+ *
+ *  1. "pushed" = every commit a `git push` from the drone ever set a branch to,
+ *     read from the branch reflogs (receive-pack logs those updates as "push").
+ *     The drone already has these commits and everything behind them.
+ *  2. Uncommitted state (changes, untracked files) is committed onto
+ *     `hatchery/rescue-<ts>`, branched from HEAD.
+ *  3. Every local branch with commits outside "pushed" — the rescue branch, but
+ *     also commits an agent made on the machine on main or any other branch —
+ *     goes into `<outDir>/<n>.bundle`, created with `--not <pushed>`. So the
+ *     bundle holds only what the drone does not have; its prerequisites are
+ *     pushed commits, and `git fetch <bundle> ...` in the drone repo works.
+ *     A repo with nothing new gets no bundle.
+ *
+ * Prints one `bundle <path> <folder>` line per bundle ("work" for /work itself).
+ * Always exits 0; diagnostics go to stderr. `workDir`/`outDir` exist for tests.
+ */
+export function rescueScript(ts: string, workDir: string = WORK_DIR, outDir: string = RESCUE_OUT_DIR): string {
   if (!TS_RE.test(ts)) throw new Error(`rescueScript: invalid timestamp ${q(ts)} (allowed: [A-Za-z0-9_-])`);
   const branch = `hatchery/rescue-${ts}`;
   const body = [
     "cd / || exit 0",
-    `W=${shellQuote(workDir)}; b=${shellQuote(branch)}`,
-    '[ -d "$W/.git" ] || exit 0',
+    `W=${shellQuote(workDir)}; O=${shellQuote(outDir)}; b=${shellQuote(branch)}; i=0`,
+    '[ -d "$W" ] || exit 0',
     "command -v git >/dev/null 2>&1 || exit 0",
-    'g() { git -C "$W" -c user.name=hatchery-worker -c user.email=worker@hatchery.invalid -c commit.gpgsign=false "$@"; }',
-    "has_head=0; g rev-parse -q --verify HEAD >/dev/null 2>&1 && has_head=1",
-    'dirty=0; [ -n "$(g status --porcelain --untracked-files=all 2>/dev/null)" ] && dirty=1',
-    'if [ "$dirty" = 0 ]; then',
-    '  [ "$has_head" = 1 ] || exit 0',
-    // Nothing uncommitted: only worth saving if HEAD is not on any remote-tracking ref.
-    '  [ -n "$(g for-each-ref --contains HEAD --format=x refs/remotes 2>/dev/null | head -n1)" ] && exit 0',
-    "fi",
-    'if [ "$has_head" = 1 ]; then',
-    '  g checkout -q -B "$b" >&2 || { echo "rescue: checkout failed" >&2; exit 0; }',
-    "else",
-    '  g symbolic-ref HEAD "refs/heads/$b" || { echo "rescue: symbolic-ref failed" >&2; exit 0; }',
-    "fi",
-    'if [ "$dirty" = 1 ]; then',
-    '  g add -A >&2 || { echo "rescue: add failed" >&2; exit 0; }',
-    `  g commit -q --no-verify -m ${shellQuote(`hatchery rescue ${ts}`)} >&2 || { echo "rescue: commit failed" >&2; exit 0; }`,
-    "fi",
-    'g rev-parse -q --verify "refs/heads/$b" >/dev/null 2>&1 && echo "$b"',
+    'mkdir -p "$O" || exit 0',
+    'g() { git -C "$r" -c user.name=hatchery-worker -c user.email=worker@hatchery.invalid -c commit.gpgsign=false "$@"; }',
+    "rescue_repo() {",
+    '  r=$1; label=$2; i=$((i + 1))',
+    // Nested repos (agent folders inside an old-style /work repo) are rescued on their own.
+    '  for d in "$r"/*/; do [ -e "$d.git" ] && [ -d "$r/.git" ] && { mkdir -p "$r/.git/info"; echo "/${d#"$r"/}" >> "$r/.git/info/exclude"; }; done',
+    '  pushed=$(for ref in $(g for-each-ref --format="%(refname)" refs/heads); do',
+    '    g reflog show --format="%H %gs" "$ref" -- 2>/dev/null; done | awk \'NF == 2 && $2 == "push" {print $1}\' | sort -u)',
+    '  if [ -n "$(g status --porcelain --untracked-files=all 2>/dev/null)" ]; then',
+    '    if g rev-parse -q --verify HEAD >/dev/null 2>&1; then',
+    '      g checkout -q -B "$b" >&2 || { echo "rescue $label: checkout failed" >&2; return 0; }',
+    "    else",
+    '      g symbolic-ref HEAD "refs/heads/$b" || { echo "rescue $label: symbolic-ref failed" >&2; return 0; }',
+    "    fi",
+    '    g add -A >&2 || { echo "rescue $label: add failed" >&2; return 0; }',
+    `    g commit -q --no-verify -m ${shellQuote(`hatchery rescue ${ts}`)} >&2 || { echo "rescue $label: commit failed" >&2; return 0; }`,
+    "  fi",
+    '  refs=""',
+    '  for ref in $(g for-each-ref --format="%(refname)" refs/heads); do',
+    '    n=$(g rev-list --count "$ref" --not $pushed 2>/dev/null) || n=0',
+    '    [ "${n:-0}" -gt 0 ] && refs="$refs $ref"',
+    "  done",
+    '  [ -n "$refs" ] || return 0',
+    '  f="$O/$i.bundle"',
+    '  if g bundle create "$f" $refs --not $pushed >/dev/null 2>&1; then echo "bundle $f $label"',
+    '  else echo "rescue $label: git bundle failed" >&2; fi',
+    "}",
+    '[ -e "$W/.git" ] && rescue_repo "$W" work',
+    'for d in "$W"/*/; do',
+    '  d=${d%/}; [ -e "$d/.git" ] || continue',
+    '  rescue_repo "$d" "${d##*/}"',
+    "done",
     "exit 0",
   ];
   return body.join("\n");

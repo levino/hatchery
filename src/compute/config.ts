@@ -13,11 +13,14 @@ import type { ComputeConfig, Limits } from "./types.ts";
 export const DEFAULT_LIMITS: Limits = {
   dailyBudgetEur: 20,
   maxMachines: 6,
-  maxMachinesPerDrone: 3,
+  // 2 = the drone's work machine plus a retiring one during a resize.
+  maxMachinesPerDrone: 2,
   maxCores: 16,
-  maxHours: 8,
-  defaultHours: 2,
+  maxHours: 12,
+  defaultHours: 10,
 };
+
+export const DEFAULT_TYPE = "cx43";
 
 /** Ledger and keys live here. */
 export function computeDir(socketDir: string): string {
@@ -73,8 +76,10 @@ export function loadComputeConfig(
     maxMachinesPerDrone: num(l, "maxMachinesPerDrone", "limits.", DEFAULT_LIMITS.maxMachinesPerDrone, { int: true }),
     maxCores: num(l, "maxCores", "limits.", DEFAULT_LIMITS.maxCores, { int: true }),
     maxHours: num(l, "maxHours", "limits.", DEFAULT_LIMITS.maxHours),
-    defaultHours: num(l, "defaultHours", "limits.", DEFAULT_LIMITS.defaultHours),
+    defaultHours: 0,
   };
+  // An older config may set only maxHours (e.g. 8): the default then follows it down.
+  limits.defaultHours = num(l, "defaultHours", "limits.", Math.min(DEFAULT_LIMITS.defaultHours, limits.maxHours));
   if (limits.defaultHours > limits.maxHours) {
     fail(`limits.defaultHours (${limits.defaultHours}) must not exceed limits.maxHours (${limits.maxHours})`);
   }
@@ -93,6 +98,15 @@ export function loadComputeConfig(
   const runStaleSec = num(raw, "runStaleSec", "", 900, { int: true });
   const reapIntervalSec = num(raw, "reapIntervalSec", "", 300, { int: true });
   if (reapIntervalSec < 10) fail(`reapIntervalSec must be >= 10 (got ${reapIntervalSec})`);
+  const hourEndMinutes = num(raw, "hourEndMinutes", "", 8);
+  if (hourEndMinutes >= 60) fail(`hourEndMinutes must be < 60 (got ${hourEndMinutes})`);
+  if (hourEndMinutes * 60 < reapIntervalSec) {
+    // Not fatal (creds also serves GitHub tokens), but idle machines may then run into the next paid hour.
+    console.error(
+      `[compute] config: hourEndMinutes (${hourEndMinutes} min) is shorter than reapIntervalSec (${reapIntervalSec} s); ` +
+        "the reaper can miss the end of a paid hour",
+    );
+  }
 
   return {
     enabled: !!hetznerToken,
@@ -105,5 +119,11 @@ export function loadComputeConfig(
     bootTimeoutSec,
     runStaleSec,
     reapIntervalSec,
+    defaultType: str(raw, "defaultType", "", DEFAULT_TYPE),
+    idleMinutes: num(raw, "idleMinutes", "", 20),
+    hourEndMinutes,
+    upgradeAfterMinutes: num(raw, "upgradeAfterMinutes", "", 45),
+    rescueRetentionDays: num(raw, "rescueRetentionDays", "", 7),
+    rescueMaxMbPerDrone: num(raw, "rescueMaxMbPerDrone", "", 2048),
   };
 }

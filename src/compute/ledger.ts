@@ -138,6 +138,20 @@ export class Ledger {
     });
   }
 
+  /**
+   * Read-modify-write of one machine in a single synchronous step, for fields
+   * that are derived from their current value (samples, users). 404 if unknown.
+   */
+  modifyMachine(id: string, fn: (m: MachineRecord) => void): MachineRecord {
+    return this.mutate((s) => {
+      const m = s.machines.find((x) => x.id === id);
+      if (!m) throw new RequestError(`unknown machine ${id}`, 404);
+      fn(m);
+      m.id = id;
+      return m;
+    });
+  }
+
   /** Machine by name or provider id, live or destroyed; a live match wins, then the newest. */
   machine(nameOrId: string): MachineRecord | undefined {
     const hits = this.state().machines.filter((m) => m.id === nameOrId || m.name === nameOrId);

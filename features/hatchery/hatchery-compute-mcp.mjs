@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // hatchery-compute-mcp — stdio MCP server inside a hatchery drone.
 //
-// Lets the Claude Code session rent disposable worker machines through the
-// per-drone socket /var/run/hatchery-sockets/compute.sock (served by the
+// Gives the Claude Code session the drone's shared work machine (one per drone,
+// every agent in its own /work/<agent>) through the per-drone socket /var/run/hatchery-sockets/compute.sock (served by the
 // creds-service on the host, which holds every real credential and enforces
 // every limit). This shim only translates MCP tool calls into HTTP requests on
 // that socket, and keeps the per-machine SSH keys + ssh config in ~/.ssh.
@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-const VERSION = "1.11.0";
+const VERSION = "1.12.0";
 const PROTOCOL_VERSION = "2025-06-18";
 const SOCKET = process.env.HATCHERY_COMPUTE_SOCKET || "/var/run/hatchery-sockets/compute.sock";
 const HEARTBEAT_MS = Number(process.env.HATCHERY_COMPUTE_HEARTBEAT_MS) || 60_000;
@@ -217,9 +217,12 @@ function presentMachine(m) {
     dockerHost: `ssh://${alias}`,
     keyFile: path.join(hcDir(), m.name),
     howToUse:
-      `Run commands with \`ssh ${alias} '<cmd>'\` (or the exec tool). Docker: \`DOCKER_HOST=ssh://${alias} docker ...\`. ` +
-      `Push code: \`git push ${alias}:/work HEAD:main\` (updates the checkout in /work). ` +
-      `Fetch results back: \`git fetch ${alias}:/work <branch>\`. Destroy the machine as soon as you are done.`,
+      `Shared work machine of this drone: work only in your own folder /work/<agent>. ` +
+      `Once: \`ssh ${alias} hatchery-workdir <agent>\`. Push code: \`git push ${alias}:/work/<agent> HEAD:main\` ` +
+      `(updates the checkout there), then install/build/test there: \`ssh ${alias} 'cd /work/<agent> && pnpm install && pnpm test'\` ` +
+      `(or exec with workdir). Docker: \`DOCKER_HOST=ssh://${alias} docker ...\`. ` +
+      `Fetch results back promptly: \`git fetch ${alias}:/work/<agent> <branch>\` — the machine is deleted when idle at the end ` +
+      `of a paid hour. Do not destroy it yourself.`,
   };
 }
 
@@ -229,50 +232,59 @@ function presentMachine(m) {
 
 const str = (description, extra = {}) => ({ type: "string", description, ...extra });
 const MACHINE = str("Machine name as returned by create/list (e.g. \"hc-mydrone-ab12\").");
+const AGENT_DIR = "/work/<agent> (your own folder, e.g. /work/lead, /work/tester-1)";
 
 const TOOLS = [
   {
     name: "host_status",
     description:
-      "Load and free capacity of the hatchery host this drone runs on (load average, cores, free RAM/disk, running drones), " +
-      "plus live worker machines and today's compute spend/budget. Check this before heavy work: if the host is busy, " +
-      "or a build/test run would take more than a few minutes, rent a worker machine instead of running it locally.",
+      "Load of the hatchery host this drone runs on (load average, cores, free RAM/disk, running drones), today's compute " +
+      "spend/budget, and this drone's work machines with their load (load1/5/15, loadAvg60m, atLimitMinutes, memUsedPct), " +
+      "paid hour (paidUntil, minutesLeftInPaidHour), idleMinutes, agents using them and upgradeSuggested.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: () => api("GET", "/host_status"),
   },
   {
     name: "offers",
     description:
-      "Machine types you may rent right now (only those within the configured limits): cores, RAM, disk, EUR per started hour, " +
-      "architecture. Also returns the limits. Pick the smallest type that fits the job.",
+      "Machine types you may rent (only those within the configured limits): cores, RAM, disk, EUR per started hour, " +
+      "architecture, shared/dedicated vCPU. Also returns the limits. Upgrade path: cx43 (default) -> cx53 -> ccx33/ccx43 " +
+      "(dedicated, only if shared CPU is too slow).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: () => api("GET", "/offers"),
   },
   {
     name: "create",
     description:
-      "Rent a disposable worker machine (root SSH, Docker preinstalled, empty git repo at /work that accepts pushes). " +
-      "Blocks until the machine is ready (can take 1-3 minutes). Afterwards `ssh <sshAlias>` and `DOCKER_HOST=ssh://<sshAlias>` work " +
-      "from this drone. Get code onto it with `git push <sshAlias>:/work HEAD:main` (updates the checkout in /work) and results " +
-      "back with `git fetch <sshAlias>:/work <branch>`. Costs money per started hour: destroy it as soon as you are done.",
+      "Get this drone's shared work machine (root SSH, Docker, git). If the drone already has one, it is returned " +
+      "(`reused: true`) — call `list` first, usually it exists. Otherwise one is created (default type from the host config, " +
+      "normally cx43) and the call blocks until it is ready (1-3 minutes). Every agent works in " + AGENT_DIR + ": " +
+      "`ssh <sshAlias> hatchery-workdir <agent>` once, then `git push <sshAlias>:/work/<agent> HEAD:main` and run installs/" +
+      "builds/tests there. Do not destroy it: the host deletes it when it is idle at the end of a paid hour.",
     inputSchema: {
       type: "object",
       properties: {
-        type: str("Machine type from the offers tool, e.g. \"ccx23\"."),
-        reason: str("Concrete reason, e.g. \"run e2e suite of PR #42 with postgres via docker compose\". Logged and shown to the user."),
+        reason: str("Concrete reason, e.g. \"build + e2e suite of PR #42 with postgres via docker compose\". Logged and shown to the user."),
+        type: str("Machine type from offers. Omit for the default. Only used when a new machine is created."),
+        agent: str("Your agent/sub-agent name, also your folder /work/<agent> (e.g. \"lead\", \"tester-1\")."),
         max_hours: {
           type: "number",
-          description: "Hard lifetime in hours; the machine is deleted after that. Default from the host config. Keep it short.",
+          description: "Hard lifetime in hours for a NEW machine (default from the host config). Ignored when the machine is reused.",
           minimum: 0.1,
         },
-        agent: str("Your agent/sub-agent name, for attribution (e.g. \"lead\", \"tester-1\")."),
+        force_new: {
+          type: "boolean",
+          description:
+            "Create a new machine even though the drone has one; the old one retires (no longer handed out, deleted when idle). " +
+            "Rarely needed — to switch type use resize.",
+        },
       },
-      required: ["type", "reason"],
+      required: ["reason"],
       additionalProperties: false,
     },
     run: async (a) => {
-      const body = { type: a.type, reason: a.reason };
-      for (const k of ["max_hours", "agent"]) if (a[k] !== undefined) body[k] = a[k];
+      const body = { reason: a.reason };
+      for (const k of ["type", "max_hours", "agent", "force_new"]) if (a[k] !== undefined) body[k] = a[k];
       const r = await api("POST", "/machines", body);
       return { ...r, machine: presentMachine(r.machine) };
     },
@@ -280,8 +292,10 @@ const TOOLS = [
   {
     name: "list",
     description:
-      "This drone's live worker machines with type, IP, expiry, reason and cost so far (EUR). Also refreshes the local SSH " +
-      "config so `ssh <sshAlias>` works for each, and forgets machines that are gone. Use it to check for forgotten machines.",
+      "This drone's work machines (the active one first, then `retiring` ones) with type, IP, expiry, cost so far, load " +
+      "(load1/5/15, loadAvg60m, atLimitMinutes, memUsedPct), paidUntil/minutesLeftInPaidHour, idleMinutes, agents using it, " +
+      "folders in /work and upgradeSuggested (+ upgradeReason, suggestedType). Also refreshes the local SSH config so " +
+      "`ssh <sshAlias>` works for each, and forgets machines that are gone. Call this first.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: async () => {
       const r = await api("GET", "/machines");
@@ -294,14 +308,18 @@ const TOOLS = [
   {
     name: "exec",
     description:
-      "Run a shell command on a worker machine as root (via the host) and return exitCode, stdout, stderr (each capped at 64 KiB, " +
-      "tail kept). Good for short commands; for long or interactive work prefer `ssh <sshAlias>` from Bash.",
+      "Run a shell command on a work machine as root (via the host) and return exitCode, stdout, stderr (each capped at " +
+      "64 KiB, tail kept). With `workdir` it runs in /work/<workdir> (created as a push-ready git repo if missing) — use your " +
+      "agent name. Good for short commands; for long or streaming output prefer `ssh <sshAlias>` from Bash.",
     inputSchema: {
       type: "object",
       properties: {
         machine: MACHINE,
-        command: str("Shell command, e.g. \"cd /work && npm ci && npm test\"."),
-        timeout_sec: { type: "number", description: "Kill the command after this many seconds.", minimum: 1 },
+        command: str("Shell command, e.g. \"pnpm install && pnpm test\"."),
+        workdir: str("Your folder under /work, normally your agent name (e.g. \"lead\" -> /work/lead).", {
+          pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+        }),
+        timeout_sec: { type: "number", description: "Kill the command after this many seconds (default 600, max 3600).", minimum: 1 },
       },
       required: ["machine", "command"],
       additionalProperties: false,
@@ -309,14 +327,17 @@ const TOOLS = [
     run: (a) =>
       api("POST", `/machines/${encodeURIComponent(a.machine)}/exec`, {
         command: a.command,
+        ...(a.workdir !== undefined ? { workdir: a.workdir } : {}),
         ...(a.timeout_sec !== undefined ? { timeout_sec: a.timeout_sec } : {}),
       }),
   },
   {
     name: "destroy",
     description:
-      "Delete a worker machine now (billing stops; everything on it is gone — fetch results first). Always call this as soon as " +
-      "the work is done; do not rely on the automatic expiry. Returns the final cost.",
+      "Delete a work machine NOW (everything on it is gone). Normally do NOT call this: the machine is shared by all agents " +
+      "of this drone, and the host deletes it by itself when it is idle at the end of a paid hour (Hetzner bills every " +
+      "started hour, so deleting early saves nothing). Only the lead, when all work is done and fetched back, or for a " +
+      "broken machine. Returns the final cost.",
     inputSchema: {
       type: "object",
       properties: { machine: MACHINE },
@@ -337,15 +358,17 @@ const TOOLS = [
   {
     name: "resize",
     description:
-      "Replace a machine with one of another type (e.g. after OOM or when it is far too slow). Creates the new machine, carries " +
-      "/work over via git (uncommitted changes land on a hatchery/resize-<ts> branch), then deletes the old one. Returns the new " +
-      "machine — it has a NEW name and ssh alias.",
+      "Move the drone to a bigger machine when `list` shows upgradeSuggested (load at its limit for a long time, or OOM " +
+      "kills) and your work is CPU/RAM-bound. Creates the new machine (it becomes the drone's work machine, NEW name and ssh " +
+      "alias); the old one keeps running as `retiring` until idle, nothing is copied — every agent pushes its branch to the " +
+      "new machine's /work/<agent> and continues there. Path: cx43 -> cx53 -> ccx33/ccx43 (dedicated vCPU only if shared " +
+      "CPU is too slow).",
     inputSchema: {
       type: "object",
       properties: {
         machine: MACHINE,
-        type: str("New machine type from offers."),
-        reason: str("Why the resize, e.g. \"jest OOM-killed on 8 GB\"."),
+        type: str("New machine type from offers, e.g. \"cx53\" (or the suggestedType from list)."),
+        reason: str("Why, e.g. \"load5 >= 8 for 50 min during cargo build\"."),
       },
       required: ["machine", "type"],
       additionalProperties: false,
@@ -355,7 +378,6 @@ const TOOLS = [
         type: a.type,
         ...(a.reason !== undefined ? { reason: a.reason } : {}),
       });
-      if (r.machine && r.machine.name !== a.machine) forgetMachine(a.machine);
       return { ...r, machine: presentMachine(r.machine) };
     },
   },
@@ -416,8 +438,9 @@ async function handle(msg) {
         capabilities: { tools: {} },
         serverInfo: { name: "hatchery-compute", version: VERSION },
         instructions:
-          "Rent disposable worker machines for heavy builds, test suites and docker compose stacks. " +
-          "See the hatchery-compute skill. Always destroy machines when done.",
+          "This drone has one shared work machine for installs, builds, test suites and docker compose stacks: " +
+          "edit code here, run the heavy part there, each agent in /work/<agent>. Call list first. " +
+          "See the hatchery-compute skill. Do not destroy the shared machine; push results back promptly.",
       });
     case "notifications/initialized":
     case "notifications/cancelled":

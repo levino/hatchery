@@ -12,6 +12,7 @@
  * other host.
  */
 import { execFile, spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
 import { chmod, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -316,6 +317,66 @@ export function sshExec(opts: {
     });
 
     child.stdin.end(preamble + (opts.stdin ?? ""));
+  });
+}
+
+/**
+ * Copy one file from the machine to `localPath` (binary-safe, streamed; the
+ * local file is created 0600 and removed again on failure). Throws with the
+ * ssh/remote error on a non-zero exit or timeout. Returns the bytes written.
+ */
+export function sshDownload(opts: {
+  host: string;
+  keyPath: string;
+  remotePath: string;
+  localPath: string;
+  timeoutSec?: number;
+  connectTimeoutSec?: number;
+  user?: string;
+}): Promise<number> {
+  const args = [
+    ...sshArgs({ host: opts.host, keyPath: opts.keyPath, user: opts.user, connectTimeoutSec: opts.connectTimeoutSec }),
+    `cat -- ${shellQuote(opts.remotePath)}`,
+  ];
+  const timeoutMs = Math.max(1, opts.timeoutSec ?? DEFAULT_EXEC_TIMEOUT_SEC) * 1000;
+  return new Promise((resolve, reject) => {
+    const child = spawn("ssh", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const file = createWriteStream(opts.localPath, { mode: 0o600 });
+    const err = new TailBuffer(4096);
+    let bytes = 0;
+    let timedOut = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    const fail = (msg: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill("SIGKILL");
+      file.destroy();
+      rm(opts.localPath, { force: true }).finally(() => reject(new Error(msg)));
+    };
+    child.stdout.on("data", (c: Buffer) => (bytes += c.length));
+    child.stdout.pipe(file);
+    child.stderr.on("data", (c: Buffer) => err.push(c));
+    file.on("error", (e) => fail(`writing ${opts.localPath}: ${e.message}`));
+    child.on("error", (e) => fail(`ssh: could not start: ${e.message}`));
+    child.on("close", (code) => {
+      if (settled) return;
+      if (timedOut) return fail(`download timed out after ${timeoutMs / 1000}s`);
+      if (code !== 0) return fail(`download of ${opts.remotePath} failed (exit ${code}): ${err.toString().trim()}`);
+      // pipe() ends the file once stdout ends; wait until it is flushed and closed.
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(bytes);
+      };
+      if (file.closed) done();
+      else file.once("close", done);
+    });
   });
 }
 

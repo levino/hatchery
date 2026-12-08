@@ -303,7 +303,7 @@ CONNECT
 chmod +x /usr/local/bin/connect-claude
 
 # --- hatchery-compute MCP ---
-# Stdio MCP server that rents disposable worker machines through the per-drone
+# Stdio MCP server for the drone's shared work machine, through the per-drone
 # compute.sock (docs/compute.mdx), plus the skill that tells the agent when and
 # how. Registered with Claude Code in post-start, and only when the host has
 # compute enabled (i.e. the socket exists).
@@ -395,12 +395,13 @@ give the drone the user's whole account. If the token is missing, tell the user 
 
 ## hatchery-compute
 
-If the host enabled it, the `hatchery-compute` MCP tools (`host_status`, `offers`, `create`, `list`,
-`exec`, `destroy`, `resize`) rent disposable worker machines for builds, test suites and
-`docker compose` stacks, so heavy work doesn't load the shared host. Code goes over SSH only
-(`git push <sshAlias>:/work HEAD:main`, `git fetch` back). Follow the `hatchery-compute`
-skill: smallest machine that fits, concrete `reason`, `destroy` as soon as you are done, and on a
-limit refusal (HTTP 403) stop and ask — never work around it or copy credentials onto a machine.
+If the host enabled it, the drone has one shared **work machine** (`hatchery-compute` MCP tools:
+`list`, `create`, `exec`, `resize`, `host_status`, `offers`, `destroy`). Edit code here; install
+dependencies, build and test there, each agent in its own `/work/<agent>`
+(`git push <sshAlias>:/work/<agent> HEAD:main`, `git fetch` back promptly). Don't run
+`pnpm install`/`cargo build`/heavy suites in the drone. Follow the `hatchery-compute` skill:
+`list` first, don't destroy the shared machine, resize only when `upgradeSuggested`, and on a limit
+refusal (HTTP 403) stop and ask — never work around it or copy credentials onto a machine.
 CLAUDEMD
   chown -R 1000:1000 "$CLAUDE_DIR" 2>/dev/null || true
 fi

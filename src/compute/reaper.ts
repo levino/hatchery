@@ -2,36 +2,33 @@
  * Cleanup for hatchery-compute (docs/compute.mdx, "Cleanup"). Only machines
  * labelled hatchery.managed=true AND hatchery.host=<cfg.hostId> are touched.
  *
- * A machine is deleted if
- *   1. its expiresAt (ledger, else label) is past                 -> "expired"
- *   2. its drone no longer runs, or its run is stale              -> "orphaned"
- *   3. it never became ready within bootTimeoutSec (+60 s grace)  -> "boot-timeout"
- *   4. it is at the provider but not in the ledger, older than
- *      bootTimeoutSec                                             -> "foreign"
+ * Every cycle first samples each live, ready machine over SSH (load, cores,
+ * memory, SSH sessions, OOM counter, /work folders; see load.ts) and keeps the
+ * last SAMPLE_KEEP samples in the ledger.
+ *
+ * Hetzner bills every started hour, so deleting a machine early in a paid hour
+ * saves nothing. "Hard" rules delete at once; "soft" rules only in the last
+ * cfg.hourEndMinutes of the machine's current paid hour:
+ *   hard  expired        expiresAt is past, or less than hourEndMinutes away
+ *                        (so the next hour is never started)
+ *   hard  boot-timeout   never ready within bootTimeoutSec (+60 s grace)
+ *   soft  orphaned       its drone no longer runs, or no run that used it is alive
+ *   soft  idle-hour-end  idle for >= cfg.idleMinutes (needs a fresh sample)
+ *   hard  foreign        at the provider, not live in the ledger, older than bootTimeoutSec
  * Ledger records that are live but gone at the provider are marked "vanished".
  *
- * Before deleting a reachable ledger machine, /work is rescued: a rescue
- * branch is committed on the machine, fetched into a host-side scratch repo,
- * and bundled to <socketDir>/<drone>/rescue/<machine>-<ts>.bundle.
+ * Before deleting a reachable ledger machine, /work is rescued into git bundles
+ * (rescue.ts). Afterwards old rescue bundles are pruned.
  */
-import { rmSync } from "node:fs";
-import { join } from "node:path";
+import { SAMPLE_SCRIPT } from "./cloudinit.ts";
+import { idleMinutes, isBusy, paidHour, parseSample, SAMPLE_KEEP, sampleFresh } from "./load.ts";
+import { pruneRescue, rescueMachine } from "./rescue.ts";
 import { LABEL, RequestError } from "./types.ts";
 import type { MachineRecord } from "./types.ts";
-import {
-  destroyRecord,
-  fetchToScratch,
-  ownMachines,
-  makeRedactor,
-  rescueDir,
-  rescueOnMachine,
-  stamp,
-  defaultGit,
-  type ComputeDeps,
-} from "./service.ts";
+import { destroyRecord, ownMachines, makeRedactor, type ComputeDeps } from "./service.ts";
 import { msg } from "../zerg.ts";
 
-export type ReapRule = "expired" | "orphaned" | "boot-timeout" | "foreign" | "vanished";
+export type ReapRule = "expired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "foreign" | "vanished";
 
 export interface ReapAction {
   name: string;
@@ -49,7 +46,11 @@ export interface ReapAction {
 export interface ReapReport {
   dryRun: boolean;
   checked: number;
+  /** Machines sampled successfully this cycle (none in dry-run). */
+  sampled: number;
   actions: ReapAction[];
+  /** Rescue bundles deleted by retention. */
+  pruned: string[];
 }
 
 const BOOT_GRACE_SEC = 60;
@@ -57,57 +58,71 @@ const BOOT_GRACE_SEC = 60;
 const VANISH_GRACE_MS = 120_000;
 const RESCUE_CONNECT_SEC = 5;
 const RESCUE_TIMEOUT_SEC = 120;
+const SAMPLE_CONNECT_SEC = 5;
+const SAMPLE_TIMEOUT_SEC = 20;
 
-function judge(
+function runsAlive(deps: ComputeDeps, rec: MachineRecord, now: Date): boolean {
+  const runs = new Set([rec.run, ...(rec.users ?? []).map((u) => u.run)]);
+  return [...runs].some((r) => deps.ledger.runAlive(r, deps.cfg.runStaleSec, now));
+}
+
+export function judge(
   deps: ComputeDeps,
   rec: MachineRecord,
   now: Date,
   running: Set<string> | null,
 ): { rule: ReapRule; detail: string } | null {
   const cfg = deps.cfg;
-  if (Date.parse(rec.expiresAt) <= now.getTime()) return { rule: "expired", detail: `expired at ${rec.expiresAt}` };
-  if (running && !running.has(rec.drone)) return { rule: "orphaned", detail: "drone no longer runs" };
-  if (!deps.ledger.runAlive(rec.run, cfg.runStaleSec, now)) {
-    return { rule: "orphaned", detail: `run had no heartbeat for ${cfg.runStaleSec}s` };
+  const windowMs = cfg.hourEndMinutes * 60_000;
+  if (Date.parse(rec.expiresAt) - windowMs <= now.getTime()) return { rule: "expired", detail: `expires at ${rec.expiresAt}` };
+  if (!rec.readyAt) {
+    if (now.getTime() - Date.parse(rec.createdAt) > (cfg.bootTimeoutSec + BOOT_GRACE_SEC) * 1000) {
+      return { rule: "boot-timeout", detail: `not ready after ${cfg.bootTimeoutSec}s` };
+    }
+    return null;
   }
-  if (!rec.readyAt && now.getTime() - Date.parse(rec.createdAt) > (cfg.bootTimeoutSec + BOOT_GRACE_SEC) * 1000) {
-    return { rule: "boot-timeout", detail: `not ready after ${cfg.bootTimeoutSec}s` };
+  // Soft rules: only at the end of the paid hour.
+  const { minutesLeft } = paidHour(rec, now);
+  if (minutesLeft > cfg.hourEndMinutes) return null;
+  const left = `${Math.round(minutesLeft * 10) / 10} min left in the paid hour`;
+  if (running && !running.has(rec.drone)) return { rule: "orphaned", detail: `drone no longer runs; ${left}` };
+  if (!runsAlive(deps, rec, now)) {
+    return { rule: "orphaned", detail: `no run that used it had a heartbeat for ${cfg.runStaleSec}s; ${left}` };
+  }
+  const idle = idleMinutes(rec, now);
+  if (idle >= cfg.idleMinutes && sampleFresh(rec, now, cfg)) {
+    return { rule: "idle-hour-end", detail: `idle for ${idle} min; ${left}` };
   }
   return null;
 }
 
-async function rescue(deps: ComputeDeps, rec: MachineRecord, now: Date, log: (l: string) => void): Promise<string[]> {
-  if (!rec.ip || !rec.readyAt) return [];
-  const redact = makeRedactor(deps.cfg);
-  const out: string[] = [];
-  const ts = stamp(now);
-  let branch: string | null;
+/** Samples one machine and stores the result. Returns false if it could not be sampled. */
+export async function sampleMachine(deps: ComputeDeps, rec: MachineRecord, now: Date): Promise<boolean> {
+  if (!rec.ip || !rec.readyAt) return false;
+  let parsed: ReturnType<typeof parseSample> = null;
   try {
-    branch = await rescueOnMachine(deps, rec, ts, { connectTimeoutSec: RESCUE_CONNECT_SEC, timeoutSec: RESCUE_TIMEOUT_SEC });
-  } catch (err) {
-    log(`[compute] rescue skipped for ${rec.name}: ${redact(err instanceof Error ? err.message : String(err))}`);
-    return [];
-  }
-  if (!branch) return [];
-  let scratch: string | undefined;
+    const r = await deps.ssh.sshExec({
+      host: rec.ip,
+      keyPath: rec.keyPath,
+      command: SAMPLE_SCRIPT,
+      connectTimeoutSec: SAMPLE_CONNECT_SEC,
+      timeoutSec: SAMPLE_TIMEOUT_SEC,
+    });
+    if (r.exitCode === 0) parsed = parseSample(r.stdout, now);
+  } catch {}
+  if (!parsed) return false;
+  const { sample, workDirs } = parsed;
   try {
-    scratch = await fetchToScratch(deps, rec, branch);
-    const bundle = join(rescueDir(deps.socketDir, rec.drone), `${rec.name}-${ts}.bundle`);
-    const r = await (deps.git ?? defaultGit)(["-C", scratch, "bundle", "create", "-q", bundle, `refs/heads/${branch}`]);
-    if (r.code !== 0) throw new Error(`git bundle failed: ${r.stderr.trim().slice(-300)}`);
-    out.push(bundle);
-    log(`${msg.workerRescued} [${rec.drone}] ${rec.name} -> ${bundle}`);
+    deps.ledger.modifyMachine(rec.id, (m) => {
+      m.samples = [...(m.samples ?? []), sample].slice(-SAMPLE_KEEP);
+      m.workDirs = workDirs;
+      if (isBusy(sample) && (!m.lastBusyAt || Date.parse(m.lastBusyAt) < now.getTime())) m.lastBusyAt = sample.at;
+    });
   } catch (err) {
-    log(`[compute] rescue of ${rec.name} failed: ${redact(err instanceof Error ? err.message : String(err))}`);
-  } finally {
-    if (scratch) rmSync(scratch, { recursive: true, force: true });
+    if (!(err instanceof RequestError && err.status === 404)) throw err;
+    return false;
   }
-  if (out.length) {
-    try {
-      deps.ledger.updateMachine(rec.id, { rescued: [...(rec.rescued ?? []), ...out] });
-    } catch {}
-  }
-  return out;
+  return true;
 }
 
 export async function reap(deps: ComputeDeps, opts: { dryRun?: boolean } = {}): Promise<ReapReport> {
@@ -128,6 +143,12 @@ export async function reap(deps: ComputeDeps, opts: { dryRun?: boolean } = {}): 
   }
 
   const providerIds = new Set(atProvider.map((m) => m.id));
+  let sampled = 0;
+  if (!dryRun) {
+    const toSample = deps.ledger.live().filter((m) => providerIds.has(m.id) && m.readyAt && m.ip);
+    const ok = await Promise.all(toSample.map((m) => sampleMachine(deps, m, now).catch(() => false)));
+    sampled = ok.filter(Boolean).length;
+  }
   const all = deps.ledger.state().machines;
   const live = all.filter((m) => !m.destroyedAt);
   // A ledger record closed while its server is still at the provider counts as
@@ -153,7 +174,7 @@ export async function reap(deps: ComputeDeps, opts: { dryRun?: boolean } = {}): 
     const a: ReapAction = { name: rec.name, id: rec.id, drone: rec.drone, ...verdict, rescued: [], done: false };
     actions.push(a);
     if (dryRun) continue;
-    a.rescued = await rescue(deps, rec, now, log);
+    a.rescued = await rescueMachine(deps, rec, now, log, { connectTimeoutSec: RESCUE_CONNECT_SEC, timeoutSec: RESCUE_TIMEOUT_SEC });
     try {
       const fresh = deps.ledger.machine(rec.id) ?? rec;
       await destroyRecord({ ...deps, log }, fresh, verdict.rule);
@@ -188,12 +209,14 @@ export async function reap(deps: ComputeDeps, opts: { dryRun?: boolean } = {}): 
     }
   }
 
+  let pruned: string[] = [];
   if (!dryRun) {
     try {
       deps.ledger.pruneRuns(cfg.runStaleSec, now);
     } catch (err) {
       if (!(err instanceof RequestError)) throw err;
     }
+    pruned = pruneRescue(deps.socketDir, cfg, now, log);
   }
-  return { dryRun, checked: live.length + atProvider.filter((m) => !known.has(m.id)).length, actions };
+  return { dryRun, checked: live.length + atProvider.filter((m) => !known.has(m.id)).length, sampled, actions, pruned };
 }

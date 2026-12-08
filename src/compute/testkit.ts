@@ -2,7 +2,7 @@
  * Fakes for compute tests (not a test file itself): in-memory provider,
  * scripted ssh module, and a deps factory on a tmp dir.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dockerHostUrl, gitSshCommand, type ExecResult } from "./ssh.ts";
@@ -15,6 +15,8 @@ export const HETZNER_TOKEN = "HETZNER-SECRET-TOKEN-0123456789";
 export const OFFERS: Offer[] = [
   { type: "cx22", cores: 2, ramGb: 4, diskGb: 40, eurPerHour: 0.01, arch: "x86", cpuType: "shared" },
   { type: "ccx23", cores: 4, ramGb: 16, diskGb: 160, eurPerHour: 1, arch: "x86", cpuType: "dedicated" },
+  { type: "cx43", cores: 8, ramGb: 16, diskGb: 160, eurPerHour: 0.03, arch: "x86", cpuType: "shared" },
+  { type: "cx53", cores: 16, ramGb: 32, diskGb: 320, eurPerHour: 0.056, arch: "x86", cpuType: "shared" },
   { type: "ccx63", cores: 48, ramGb: 192, diskGb: 960, eurPerHour: 5, arch: "x86", cpuType: "dedicated" },
 ];
 
@@ -78,11 +80,21 @@ export interface ExecCall {
   connectTimeoutSec?: number;
 }
 
+export interface DownloadCall {
+  host: string;
+  keyPath: string;
+  remotePath: string;
+  localPath: string;
+}
+
 export function fakeSsh(opts: {
   ready?: (host: string) => boolean;
   exec?: (c: ExecCall) => Partial<ExecResult> | Promise<Partial<ExecResult>>;
+  /** Default: copy the local file `remotePath` (tests run machine scripts locally). */
+  download?: (c: DownloadCall) => void | Promise<void>;
 } = {}) {
   const calls: ExecCall[] = [];
+  const downloads: DownloadCall[] = [];
   const ssh: Ssh = {
     async generateKeyPair(dir: string, name: string) {
       mkdirSync(dir, { recursive: true });
@@ -102,13 +114,19 @@ export function fakeSsh(opts: {
       const r = await (opts.exec?.(o) ?? {});
       return { exitCode: 0, stdout: "", stderr: "", timedOut: false, ...r };
     },
+    async sshDownload(o) {
+      downloads.push({ host: o.host, keyPath: o.keyPath, remotePath: o.remotePath, localPath: o.localPath });
+      if (opts.download) await opts.download(o);
+      else copyFileSync(o.remotePath, o.localPath);
+      return statSync(o.localPath).size;
+    },
     async waitReady(o) {
       return opts.ready ? opts.ready(o.host) : true;
     },
     gitSshCommand,
     dockerHostUrl,
   };
-  return { ssh, calls };
+  return { ssh, calls, downloads };
 }
 
 export function testConfig(over: Partial<ComputeConfig> = {}): ComputeConfig {
@@ -123,6 +141,12 @@ export function testConfig(over: Partial<ComputeConfig> = {}): ComputeConfig {
     bootTimeoutSec: 2,
     runStaleSec: 900,
     reapIntervalSec: 300,
+    defaultType: "cx43",
+    idleMinutes: 20,
+    hourEndMinutes: 8,
+    upgradeAfterMinutes: 45,
+    rescueRetentionDays: 7,
+    rescueMaxMbPerDrone: 2048,
     ...over,
   };
 }

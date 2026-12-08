@@ -1,6 +1,6 @@
 {
   "id": "hatchery",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "name": "Hatchery Drone Setup",
   "description": "SSH keys, Tailscale join, git/gh credential helpers, Claude auth (inference-only token or, per drone, /login), hatchery-compute MCP server + skill for disposable worker machines",
   "installsAfter": [

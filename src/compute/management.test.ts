@@ -39,6 +39,10 @@ function fakeAdmin() {
         hostId: "testhost",
         location: "nbg1",
         image: "docker-ce",
+        defaultType: "cx43",
+        idleMinutes: 20,
+        hourEndMinutes: 8,
+        upgradeAfterMinutes: 45,
       };
     },
     listAll: async (opts = {}) => {
@@ -55,6 +59,8 @@ function fakeAdmin() {
       const r: ReapReport = {
         dryRun: !!opts.dryRun,
         checked: 1,
+        sampled: 0,
+        pruned: [],
         actions: [{ name: ROW.name, id: ROW.id, drone: ROW.drone, rule: "expired", detail: "x", rescued: [], done: !opts.dryRun }],
       };
       return r;
@@ -175,7 +181,7 @@ test("computeAdmin: wraps a real service; provider errors on delete become a red
     let reaped = 0;
     const admin = computeAdmin(k.svc, async (opts) => {
       reaped++;
-      return { dryRun: !!opts.dryRun, checked: 0, actions: [] };
+      return { dryRun: !!opts.dryRun, checked: 0, sampled: 0, actions: [], pruned: [] };
     });
     await withServer(admin, async (dir) => {
       const rows = await managementCall<{ machines: AdminRow[] }>(dir, "GET", "/compute/machines");

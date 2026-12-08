@@ -74,7 +74,7 @@ test("socket: run header required for POST /machines and /heartbeat; any run hea
     assert.deepEqual([r.status, r.body], [200, { ok: true }]);
     r = await call(sa, "GET", "/offers", { run: "run-2" });
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body.offers.map((o: { type: string }) => o.type), ["cx22", "ccx23"]);
+    assert.deepEqual(r.body.offers.map((o: { type: string }) => o.type), ["cx22", "ccx23", "cx43", "cx53"]);
     assert.equal(r.body.limits.maxCores, 16);
     assert.deepEqual(k.ledger.state().runs.map((x) => x.id).sort(), ["run-1", "run-2"]);
   });
@@ -103,15 +103,27 @@ test("socket: machine lifecycle, status codes and drone isolation", async () => 
     assert.deepEqual(r.body, { exitCode: 0, stdout: "", stderr: "" });
     assert.equal(k.ssh.calls.at(-1)!.timeoutSec, 5);
 
-    r = await call(sa, "POST", "/machines", { run: "run-1", body: { type: "ccx63", reason: "huge" } });
+    // a second agent gets the same machine; force_new creates (and is checked against limits)
+    r = await call(sa, "POST", "/machines", { run: "run-2", body: { reason: "tests", agent: "tester" } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.body.reused, true);
+    assert.equal(r.body.machine.name, name);
+    r = await call(sa, "POST", `/machines/${name}/exec`, { run: "run-2", body: { command: "npm test", workdir: "tester" } });
+    assert.equal(r.status, 200, r.text);
+    assert.match(k.ssh.calls.at(-1)!.command, /cd '\/work\/tester' \|\| exit 1\nnpm test$/);
+    r = await call(sa, "POST", `/machines/${name}/exec`, { body: { command: "x", workdir: "../etc" } });
+    assert.equal(r.status, 400);
+    r = await call(sa, "POST", "/machines", { run: "run-1", body: { type: "ccx63", reason: "huge", force_new: true } });
     assert.equal(r.status, 403);
     assert.match(r.body.error, /maxCores/);
-    r = await call(sa, "POST", "/machines", { run: "run-1", body: { type: "zzz", reason: "x" } });
+    r = await call(sa, "POST", "/machines", { run: "run-1", body: { type: "zzz", reason: "x", force_new: true } });
     assert.equal(r.status, 400);
 
     r = await call(sa, "GET", "/host_status");
     assert.equal(r.status, 200);
     assert.equal(r.body.liveMachines, 1);
+    assert.deepEqual(r.body.machines.map((m: { name: string }) => m.name), [name]);
+    assert.ok(r.body.machines[0].agents.includes("tester"));
 
     r = await call(sa, "DELETE", `/machines/${name}`);
     assert.equal(r.status, 200);

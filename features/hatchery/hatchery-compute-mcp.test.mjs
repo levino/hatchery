@@ -42,6 +42,14 @@ before(async () => {
         return json(200, { machine: m });
       }
       if (req.method === "GET" && req.url === "/machines") return json(200, { machines: [...machines.values()] });
+      const ex = req.url.match(/^\/machines\/([^/]+)\/exec$/);
+      if (req.method === "POST" && ex) return json(200, { exitCode: 0, stdout: "ok\n", stderr: "" });
+      const rs = req.url.match(/^\/machines\/([^/]+)\/resize$/);
+      if (req.method === "POST" && rs) {
+        const m = machine(`hc-test-${machines.size + 1}`, `10.0.0.${machines.size + 1}`);
+        machines.set(m.name, m);
+        return json(200, { machine: m, retiring: [decodeURIComponent(rs[1])], note: "push your branches" });
+      }
       const del = req.url.match(/^\/machines\/([^/]+)$/);
       if (req.method === "DELETE" && del) {
         if (!machines.delete(decodeURIComponent(del[1]))) return json(404, { error: "unknown machine" });
@@ -117,11 +125,15 @@ test("initialize, tools/list, ping, unknown method, tools/call + run header", as
     ["host_status", "offers", "create", "list", "exec", "destroy", "resize"],
   );
   for (const t of list.result.tools) assert.equal(t.inputSchema.type, "object");
-  assert.deepEqual(list.result.tools.find((t) => t.name === "create").inputSchema.required, ["type", "reason"]);
-  assert.deepEqual(
-    Object.keys(list.result.tools.find((t) => t.name === "create").inputSchema.properties).sort(),
-    ["agent", "max_hours", "reason", "type"],
-  );
+  const tool = (n) => list.result.tools.find((t) => t.name === n);
+  assert.deepEqual(tool("create").inputSchema.required, ["reason"]);
+  assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "force_new", "max_hours", "reason", "type"]);
+  assert.deepEqual(Object.keys(tool("exec").inputSchema.properties).sort(), ["command", "machine", "timeout_sec", "workdir"]);
+  // the model is told the shared-machine rules where it decides
+  assert.match(tool("create").description, /reused: true/);
+  assert.match(tool("create").description, /\/work\/<agent>/);
+  assert.match(tool("destroy").description, /Normally do NOT call this/);
+  assert.match(tool("resize").description, /cx43 -> cx53 -> ccx33\/ccx43/);
 
   assert.deepEqual((await s.call("ping")).result, {});
   const unk = await s.call("does/not/exist");
@@ -139,7 +151,7 @@ test("initialize, tools/list, ping, unknown method, tools/call + run header", as
   for (let i = 0; i < 50 && hb().length === 0; i++) await new Promise((r) => setTimeout(r, 20));
   assert.ok(hb().length >= 1, "heartbeat sent with the run id");
 
-  const missing = await s.tool("create", { type: "cx22" });
+  const missing = await s.tool("create", { type: "cx22", reason: "" });
   assert.ok(missing.isError);
   assert.match(missing.data, /reason/);
   await s.close();
@@ -182,6 +194,26 @@ test("create writes key + ssh config and strips privateKey; destroy cleans up", 
   assert.equal(d.data.costEur, 0.02);
   assert.ok(!fs.existsSync(keyFile));
   assert.ok(!fs.readFileSync(path.join(dir, "config"), "utf8").includes(m.name));
+  await s.close();
+});
+
+test("create forwards force_new/type, exec forwards workdir, resize keeps the old alias (it retires)", async () => {
+  const s = startShim();
+  const r = await s.tool("create", { reason: "build", agent: "lead", force_new: true });
+  assert.ok(!r.isError, r.data);
+  assert.deepEqual(requests.at(-1).body, { reason: "build", agent: "lead", force_new: true });
+  assert.match(r.data.machine.howToUse, /\/work\/<agent>/);
+  assert.match(r.data.machine.howToUse, /hatchery-workdir/);
+  const name = r.data.machine.name;
+  const e = await s.tool("exec", { machine: name, command: "pnpm test", workdir: "lead" });
+  assert.ok(!e.isError, e.data);
+  assert.deepEqual(requests.at(-1).body, { command: "pnpm test", workdir: "lead" });
+  const rz = await s.tool("resize", { machine: name, type: "cx53" });
+  assert.ok(!rz.isError, rz.data);
+  assert.deepEqual(rz.data.retiring, [name]);
+  const cfg = fs.readFileSync(path.join(s.home, ".ssh", "hatchery-compute", "config"), "utf8");
+  assert.ok(cfg.includes(`Host ${name}\n`), "old machine stays reachable while it retires");
+  assert.ok(cfg.includes(`Host ${rz.data.machine.name}\n`));
   await s.close();
 });
 

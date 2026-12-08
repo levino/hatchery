@@ -442,7 +442,9 @@ computeCmd
       console.log(
         `  ${r.state.padEnd(9)} ${r.name.padEnd(22)} ${r.drone} agent=${r.agent} ${r.type} ` +
           `age ${age(r.createdAt)} ${r.costEur.toFixed(2)} EUR ${expires}` +
-          `${r.ready ? "" : " (not ready)"}${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
+          `${r.ready ? "" : " (not ready)"}${r.retiring ? " retiring" : ""}` +
+          `${r.state === "live" && r.idleMinutes !== undefined ? ` idle ${r.idleMinutes}m` : ""}` +
+          `${typeof r.load5 === "number" ? ` load5 ${r.load5}` : ""}${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
       );
     }
   });
@@ -459,6 +461,10 @@ computeCmd
       `  Limits:    maxMachines ${s.limits.maxMachines}, perDrone ${s.limits.maxMachinesPerDrone}, ` +
         `maxCores ${s.limits.maxCores}, maxHours ${s.limits.maxHours}, defaultHours ${s.limits.defaultHours}`,
     );
+    console.log(
+      `  Policy:    default ${s.defaultType}, deleted when idle ${s.idleMinutes} min and <= ${s.hourEndMinutes} min left ` +
+        `in the paid hour, upgrade suggested after ${s.upgradeAfterMinutes} min at the limit`,
+    );
   });
 
 computeCmd
@@ -467,6 +473,7 @@ computeCmd
   .description("Run the cleanup once (rescue, then delete stray machines)")
   .action(async (opts: { dryRun?: boolean }) => {
     const report = await computeCall<ReapReport>("POST", "/compute/reap", { dryRun: !!opts.dryRun });
+    for (const p of report.pruned ?? []) console.log(`  [pruned] ${p}`);
     if (report.actions.length === 0) {
       console.log(msg.reaperClean);
       return;

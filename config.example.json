@@ -11,13 +11,19 @@
     "limits": {
       "dailyBudgetEur": 20,
       "maxMachines": 6,
-      "maxMachinesPerDrone": 3,
+      "maxMachinesPerDrone": 2,
       "maxCores": 16,
-      "maxHours": 8,
-      "defaultHours": 2
+      "maxHours": 12,
+      "defaultHours": 10
     },
     "bootTimeoutSec": 600,
     "runStaleSec": 900,
-    "reapIntervalSec": 300
+    "reapIntervalSec": 300,
+    "defaultType": "cx43",
+    "idleMinutes": 20,
+    "hourEndMinutes": 8,
+    "upgradeAfterMinutes": 45,
+    "rescueRetentionDays": 7,
+    "rescueMaxMbPerDrone": 2048
   }
 }

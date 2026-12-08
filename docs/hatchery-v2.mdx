@@ -1,0 +1,376 @@
+# hatchery v2: Umgebungen statt Drones
+
+Entwurf, Stand 2026-12-08. Entscheidungen von Levin, Umsetzung schrittweise. Baut auf
+levino/hatchery#10 und [hatchery-compute](./compute.mdx) auf.
+
+## Ziel
+
+Der Host (der Orchestrierungs-Server) rechnet nichts Schweres mehr und speichert fast
+nichts. Auf ihm laufen nur noch **Umgebungen**, eine pro Projekt, in denen Claude Code
+läuft. Gebaut, installiert und getestet wird auf gemieteten Arbeitsmaschinen bei
+Hetzner, die nach getaner Arbeit wieder verschwinden.
+
+Zielgröße für den Host: etwa **100 bis 200 GB** Platte statt heute 436 GB, die fast
+voll sind.
+
+## Ist-Zustand
+
+Stand 2026-12-08 auf `levin-development`:
+
+- Platte **436 GB, zu 92 % belegt**.
+- contro-code allein hat **184 Worktrees mit zusammen 170 GB**. Der versionierte
+  Quelltext ist davon nur **36 MB**, dazu **1,2 GB** `.git`. Der Rest sind pro Worktree
+  `node_modules`, `.turbo`, `target` und Build-Ausgaben.
+- Writable Layers der Drones: **114 GB** (Android-SDKs, AVDs, Caches, `.vscode-server`,
+  `.npm`).
+- Docker-Volumes: **29 GB**.
+- Jede Drone ist ein eigener Devcontainer-Build auf dem Host. Ein Spawn dauert Minuten
+  und hinterlässt ein eigenes Image.
+- Builds, Test-Suites und Docker-Stacks laufen alle auf demselben Host und stoßen an
+  CPU- und Plattengrenzen. Siehe auch die md2-Hänger-Notiz vom 2026-11-17 (Root-FS
+  97 % voll).
+
+Kurz: Der Platz geht fast vollständig für Dinge drauf, die man jederzeit neu erzeugen
+kann. Die Quelle selbst ist klein.
+
+## Architektur
+
+<figure style={{margin: "1.5rem 0"}}>
+  <svg viewBox="0 0 900 470" role="img" aria-label="Architektur: Host mit Umgebungen pro Projekt, Arbeitsmaschine bei Hetzner im Tailnet, GitHub" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
+    <defs>
+      <marker id="v2-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
+      </marker>
+      <marker id="v2-arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#3b82f6"}} />
+      </marker>
+    </defs>
+    <text x="200" y="28" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 700}}>{"Host (klein, 100–200 GB)"}</text>
+    <text x="590" y="28" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 700}}>{"Hetzner Cloud"}</text>
+    <text x="825" y="28" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 700}}>{"GitHub"}</text>
+    <rect x="20" y="40" width="360" height="325" rx="10" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeWidth: 1.5}} />
+    <rect x="470" y="40" width="240" height="210" rx="10" style={{fill: "rgba(22,163,74,0.10)", stroke: "#16a34a", strokeWidth: 1.5}} />
+    <rect x="770" y="40" width="110" height="210" rx="10" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794", strokeWidth: 1.5}} />
+    <rect x="40" y="58" width="320" height="112" rx="6" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
+    <text x="200" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Umgebung Projekt A"}</text>
+    <text x="200" y="100" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Claude Code, Lead + Agents (Denkschleife)"}</text>
+    <text x="200" y="117" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"projekt.md (read-only)"}</text>
+    <text x="200" y="134" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"optional: Quelltext-Checkout, kein Build"}</text>
+    <text x="200" y="156" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"creds.sock · compute.sock"}</text>
+    <rect x="40" y="185" width="150" height="50" rx="6" style={{fill: "rgba(59,130,246,0.06)", stroke: "#3b82f6", strokeDasharray: "4 3"}} />
+    <text x="115" y="215" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"Umgebung Projekt B"}</text>
+    <rect x="210" y="185" width="150" height="50" rx="6" style={{fill: "rgba(59,130,246,0.06)", stroke: "#3b82f6", strokeDasharray: "4 3"}} />
+    <text x="285" y="215" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"Umgebung Projekt C"}</text>
+    <rect x="40" y="252" width="320" height="98" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
+    <text x="200" y="274" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"hatchery-creds"}</text>
+    <text x="200" y="294" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"GitHub-App-Key · Hetzner-Token · Headscale-Key"}</text>
+    <text x="200" y="311" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Repo-Scope pro Projekt · Budget · Reaper"}</text>
+    <text x="200" y="328" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Rescue-Bundles"}</text>
+    <rect x="490" y="58" width="200" height="174" rx="6" style={{fill: "rgba(22,163,74,0.08)", stroke: "#16a34a"}} />
+    <text x="590" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Arbeitsmaschine A"}</text>
+    <text x="590" y="99" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"cx43, bei Dauerlast cx53"}</text>
+    <text x="590" y="122" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"/work/agent-1"}</text>
+    <text x="590" y="138" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"/work/agent-2"}</text>
+    <text x="590" y="160" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"install · build · test"}</text>
+    <text x="590" y="176" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"docker compose · devcontainer up"}</text>
+    <text x="590" y="200" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"git-Helper → weitergeleiteter"}</text>
+    <text x="590" y="216" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Socket (kein Token auf Platte)"}</text>
+    <text x="825" y="130" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"Projekt-"}</text>
+    <text x="825" y="146" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"Repos"}</text>
+    <line x1="360" y1="100" x2="488" y2="100" style={{stroke: "#3b82f6", strokeWidth: 2.5}} markerEnd="url(#v2-arrow-blue)" />
+    <text x="424" y="92" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontWeight: 600}}>{"SSH"}</text>
+    <text x="424" y="117" textAnchor="middle" style={{fill: "currentColor", fontSize: 10, fontFamily: "ui-monospace, monospace"}}>{"ssh -R creds.sock"}</text>
+    <line x1="690" y1="110" x2="768" y2="110" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#v2-arrow)" />
+    <text x="729" y="102" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"clone/push"}</text>
+    <path d="M360,280 L580,280 L580,252" style={{fill: "none", stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#v2-arrow)" />
+    <text x="470" y="273" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Hetzner-API"}</text>
+    <path d="M360,325 L825,325 L825,252" style={{fill: "none", stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "5 4"}} markerEnd="url(#v2-arrow)" />
+    <text x="600" y="318" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Installation-Token, nur Repos des Projekts"}</text>
+    <rect x="20" y="385" width="860" height="70" rx="10" style={{fill: "rgba(59,130,246,0.06)", stroke: "#3b82f6", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
+    <text x="450" y="410" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 700}}>{"Tailnet (Headscale)"}</text>
+    <text x="450" y="430" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Levins Geräte · Umgebungen · Arbeitsmaschinen (ephemerer Pre-Auth-Key, getaggt)"}</text>
+    <text x="450" y="446" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"ACL: Maschine A nur für Levins Geräte und Umgebung A, nicht für andere Projekte"}</text>
+  </svg>
+  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Der Host hält die Geheimnisse und die Umgebungen. Die Umgebung redet per SSH mit ihrer Arbeitsmaschine und leitet dabei ihren Credential-Socket mit; nur solange diese Verbindung steht, kann die Maschine die Repos des Projekts klonen und pushen.</figcaption>
+</figure>
+
+### Umgebung statt Devcontainer-Drone
+
+- **Ein einheitliches Image für alle Projekte**: Claude Code, git, gh, ssh, node, dazu
+  sshd und Tailscale wie heute im hatchery-Feature. Kein Devcontainer-Build pro Repo
+  auf dem Host, eine Umgebung startet in Sekunden.
+- Pro Projekt genau eine Umgebung. Sie bekommt wie heute die Drone:
+  - den **Credential-Socket** (`creds.sock`) mit GitHub-Token nur für die Repos des
+    Projekts, durchgesetzt in `src/creds/scope.ts`,
+  - den **Compute-Socket** (`compute.sock`) mit dem MCP `hatchery-compute`,
+  - **Claude-Auth** wie heute (`connect-claude` oder `claude-auth login`).
+- Persistent pro Umgebung ist nur wenig: `~/.claude` (Sessions, Memory, Agent-Teams),
+  die Projektbeschreibung und ein optionaler Quelltext-Checkout.
+- **Erster Schritt beim Anlegen eines Projekts ist kein Clone**, sondern die Umgebung
+  plus eine Projektbeschreibung, die der Agent zuerst liest (siehe unten).
+
+### Agents arbeiten lokal, rechnen remote
+
+Die Denkschleife der Agents läuft in der Umgebung (das Denken passiert über die API und
+kostet den Host kaum CPU). Alles, was rechnet oder Platz braucht, passiert über SSH auf
+der Arbeitsmaschine: klonen, Abhängigkeiten installieren, bauen, testen, `docker compose`.
+
+Ein lokaler Checkout in der Umgebung ist erlaubt, zum Lesen und Bearbeiten von Quelltext.
+Dort werden aber **keine Abhängigkeiten installiert und nichts gebaut**. Genau das hat
+die 170 GB in contro-code erzeugt.
+
+### Devcontainer
+
+Nicht verboten. Ob und wie die `devcontainer.json` eines Repos genutzt wird, entscheiden
+Orchestrator und Agents, und zwar auf der Arbeitsmaschine (`devcontainer up` dort), nicht
+auf dem Host.
+
+### Arbeitsmaschinen (Schritt 1, in Arbeit)
+
+Details in [compute.mdx](./compute.mdx). Die Regeln für v2:
+
+- **Eine gemeinsame Arbeitsmaschine pro Projekt** (heute: pro Drone). Jeder Agent
+  arbeitet in seinem eigenen Verzeichnis `/work/<agent>`.
+- **Klein anfangen** (cx43). Vergrößert wird erst nach Dauerlast, **mindestens 45 Minuten
+  am Limit**, per `resize`.
+- **Gelöscht wird nur**, wenn die Maschine **mindestens 20 Minuten untätig** ist **und**
+  die bezahlte Hetzner-Stunde **in höchstens 8 Minuten endet**. Hetzner rechnet pro
+  angefangener Stunde ab, früheres Löschen spart nichts.
+- Budgetgrenzen setzt der Server durch, nicht der Prompt.
+- Ungesicherte Arbeit wird vor dem Löschen als kleines `git bundle` auf den Host
+  gerettet.
+- Löschen, nie stoppen: gestoppte Hetzner-Server kosten weiter.
+
+### Tailnet für Arbeitsmaschinen
+
+Arbeitsmaschinen treten dem Tailnet bei (Headscale, **ephemerer Pre-Auth-Key**,
+**getaggt**). So sind Dev-Server und Previews direkt von Levins Geräten erreichbar,
+ohne Port-Weiterleitung. Ephemere Knoten verschwinden aus Headscale, wenn die Maschine
+weg ist.
+
+Headscale-ACLs beschränken den Zugriff auf eine Maschine auf **Levins Geräte und die
+Umgebung, der sie gehört**. Andere Projekte und deren Maschinen sehen sie nicht.
+
+## Ablauf einer Aufgabe
+
+<figure style={{margin: "1.5rem 0"}}>
+  <svg viewBox="0 0 880 640" role="img" aria-label="Sequenz: Projekt anlegen, Umgebung, Maschine holen, klonen, bauen, pushen, Maschine verschwindet" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
+    <defs>
+      <marker id="seq2-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
+      </marker>
+      <marker id="seq2-arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" style={{fill: "#3b82f6"}} />
+      </marker>
+    </defs>
+    <rect x="30" y="20" width="120" height="36" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
+    <text x="90" y="43" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"Levin"}</text>
+    <rect x="200" y="20" width="120" height="36" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00"}} />
+    <text x="260" y="43" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"Host (hatchery)"}</text>
+    <rect x="370" y="20" width="120" height="36" rx="6" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
+    <text x="430" y="43" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"Umgebung"}</text>
+    <rect x="540" y="20" width="120" height="36" rx="6" style={{fill: "rgba(22,163,74,0.10)", stroke: "#16a34a"}} />
+    <text x="600" y="43" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"Arbeitsmaschine"}</text>
+    <rect x="720" y="20" width="120" height="36" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
+    <text x="780" y="43" textAnchor="middle" style={{fill: "currentColor", fontSize: 12, fontWeight: 600}}>{"GitHub"}</text>
+    <line x1="90" y1="56" x2="90" y2="620" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="260" y1="56" x2="260" y2="620" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="430" y1="56" x2="430" y2="620" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="600" y1="56" x2="600" y2="620" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="780" y1="56" x2="780" y2="620" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
+    <line x1="90" y1="95" x2="258" y2="95" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="175" y="87" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"hatchery env create"}</text>
+    <line x1="260" y1="135" x2="428" y2="135" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="345" y="120" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Umgebung starten,"}</text>
+    <text x="345" y="130" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"projekt.md + Sockets"}</text>
+    <rect x="365" y="155" width="130" height="30" rx="4" style={{fill: "rgba(59,130,246,0.10)", stroke: "#3b82f6"}} />
+    <text x="430" y="174" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Agent liest projekt.md"}</text>
+    <line x1="430" y1="220" x2="262" y2="220" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="345" y="212" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"compute: Maschine holen"}</text>
+    <line x1="260" y1="260" x2="598" y2="260" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="515" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"anlegen (cx43), Tailnet-Join"}</text>
+    <line x1="260" y1="295" x2="428" y2="295" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "5 4"}} markerEnd="url(#seq2-arrow)" />
+    <text x="345" y="287" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Name, IP, SSH-Key"}</text>
+    <line x1="430" y1="335" x2="598" y2="335" style={{stroke: "#3b82f6", strokeWidth: 2.5}} markerEnd="url(#seq2-arrow-blue)" />
+    <text x="515" y="327" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"ssh -R creds.sock"}</text>
+    <line x1="600" y1="375" x2="778" y2="375" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="690" y="360" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"git clone, Token über"}</text>
+    <text x="690" y="370" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"weitergeleiteten Socket"}</text>
+    <rect x="525" y="395" width="150" height="44" rx="4" style={{fill: "rgba(22,163,74,0.10)", stroke: "#16a34a"}} />
+    <text x="600" y="413" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"install, build, test,"}</text>
+    <text x="600" y="429" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"docker compose"}</text>
+    <line x1="600" y1="470" x2="778" y2="470" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="690" y="462" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"git push (Branch)"}</text>
+    <line x1="598" y1="510" x2="432" y2="510" style={{stroke: "#3b82f6", strokeWidth: 1.5, strokeDasharray: "5 4"}} markerEnd="url(#seq2-arrow-blue)" />
+    <text x="515" y="502" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Ergebnis, SSH endet"}</text>
+    <text x="690" y="528" textAnchor="middle" style={{fill: "currentColor", fontSize: 10}}>{"ab jetzt kein Repo-Zugriff"}</text>
+    <line x1="260" y1="575" x2="598" y2="575" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
+    <text x="430" y="560" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Reaper: ≥ 20 min untätig und Stunde endet"}</text>
+    <text x="430" y="570" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"in ≤ 8 min → Rescue-Bundle, löschen"}</text>
+    <line x1="580" y1="590" x2="620" y2="610" style={{stroke: "#dc2626", strokeWidth: 2}} />
+    <line x1="620" y1="590" x2="580" y2="610" style={{stroke: "#dc2626", strokeWidth: 2}} />
+  </svg>
+  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Eine Aufgabe von Anfang bis Ende. Blau ist der SSH-Kanal von der Umgebung zur Maschine, über den auch der Credential-Socket läuft. Die Maschine wird nicht sofort gelöscht, sondern erst am Ende der bezahlten Stunde, falls bis dahin niemand sie braucht.</figcaption>
+</figure>
+
+1. Levin legt ein Projekt an: `hatchery env create <projekt>`. Die Umgebung startet,
+   die Projektbeschreibung wird read-only eingehängt, Repo-Scope und Sockets werden
+   angelegt.
+2. Der Agent liest zuerst die Projektbeschreibung: welche Repos, welche Anweisungen,
+   welcher Maschinentyp.
+3. Er holt sich über `hatchery-compute` die Maschine des Projekts (oder nutzt die
+   bereits laufende).
+4. Er verbindet sich per SSH und leitet dabei `creds.sock` weiter. Auf der Maschine
+   klont er die Repos über den git-Credential-Helper, der den weitergeleiteten Socket
+   fragt.
+5. Installieren, bauen, testen, `docker compose`, alles auf der Maschine in
+   `/work/<agent>`.
+6. Push des Branches von der Maschine aus, PR mit `gh` aus der Umgebung.
+7. Die SSH-Verbindung endet, damit endet auch der Repo-Zugriff der Maschine. Bleibt sie
+   untätig, löscht der Reaper sie am Ende der bezahlten Stunde.
+
+## Credentials
+
+Entscheidung **1b**: Der Credential-Socket wird über SSH weitergeleitet. Auf der Maschine
+liegt kein Token.
+
+<table>
+  <thead>
+    <tr><th>Wo</th><th>Hält</th><th>Hält nicht</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Host (<code>hatchery-creds</code>)</td><td>GitHub-App-Key, Hetzner-Token, Headscale-Key, Ledger, SSH-Schlüssel aller Maschinen, Repo-Scope pro Projekt</td><td>–</td></tr>
+    <tr><td>Umgebung</td><td><code>creds.sock</code> (Token nur für die Projekt-Repos), <code>compute.sock</code>, Claude-Token (inference-only, tmpfs), SSH-Schlüssel der eigenen Maschine</td><td>App-Key, Hetzner-Token, Headscale-Key, Zugriff auf andere Projekte</td></tr>
+    <tr><td>Arbeitsmaschine</td><td>Public Key ihres SSH-Schlüssels, ephemerer Tailnet-Knoten; <em>nur während einer SSH-Sitzung</em> den weitergeleiteten Socket</td><td>GitHub-Token auf Platte, Claude-Token, Provider-Token, Zugriff auf Repos außerhalb des Projekts</td></tr>
+    <tr><td>Levins Geräte</td><td>SSH in Umgebung und Maschine über das Tailnet</td><td>–</td></tr>
+  </tbody>
+</table>
+
+So funktioniert die Weiterleitung:
+
+- Die Umgebung verbindet sich mit `ssh -R /run/hatchery/creds.sock:/var/run/hatchery-sockets/creds.sock`
+  (OpenSSH-Weiterleitung von Unix-Sockets; auf der Maschine braucht sshd
+  `StreamLocalBindUnlink yes`).
+- Auf der Maschine ist ein git-Credential-Helper für `https://github.com` eingerichtet,
+  der den weitergeleiteten Socket fragt, wie heute der Helper in der Drone. Er speichert
+  nichts (kein `credential.helper store` oder `cache`).
+- Der Socket setzt denselben Scope durch wie in der Umgebung: nur Repos des Projekts,
+  sonst 403.
+- Ohne SSH-Sitzung gibt es den Socket auf der Maschine nicht, also auch keinen Clone und
+  keinen Push.
+
+Einschränkung: Ein Installation-Token von GitHub gilt eine Stunde. Hat ein Prozess auf
+der Maschine sich während der Sitzung einen Token geholt, bleibt der bis zu eine Stunde
+gültig, auch nach dem Trennen. Möglicher Ausgleich: Der creds-service merkt sich, welche
+Tokens über eine weitergeleitete Sitzung ausgegeben wurden, und widerruft sie beim
+Sitzungsende (`DELETE /installation/token`). Siehe offene Fragen.
+
+## Projektbeschreibung
+
+Liegt auf dem Host unter `~/.hatchery/projects/<projekt>/projekt.md` und wird
+read-only in die Umgebung eingehängt. Der Agent liest sie als Erstes.
+
+Maßgeblich für den Repo-Scope ist **nicht** diese Datei in der Umgebung, sondern die
+Liste auf dem Host (wie heute `<drone>.repos.json`, außerhalb des Mounts). Die CLI
+übernimmt die Repo-Liste beim Anlegen und Ändern (`hatchery env create`,
+`hatchery repo connect`), die Umgebung kann ihren Scope nicht selbst erweitern.
+
+Beispiel:
+
+```markdown
+---
+projekt: contro
+repos:
+  - controrg/contro-code
+  - controrg/contro-debate-prototype
+maschine:
+  typ: cx43          # Start
+  max_typ: cx53      # resize nur nach >= 45 min am Limit
+devcontainer: agent  # Agents entscheiden, ob devcontainer up auf der Maschine
+android: offen       # siehe Abschnitt Android
+---
+
+# contro
+
+## Anweisungen
+- Repos auf der Arbeitsmaschine klonen, nicht in der Umgebung bauen.
+- Jeder Agent arbeitet in /work/<agent>.
+- Änderungen an requirements/ nur mit dem Codewort aus AGENTS.md.
+- PRs gegen main, ein PR pro Aufgabe.
+
+## Notizen
+- Tests: pnpm turbo test; E2E braucht docker compose (Postgres).
+- Preview: pnpm dev, erreichbar über das Tailnet unter <maschine>:3000.
+```
+
+## Android
+
+Hetzner Cloud bietet kein `/dev/kvm` (geprüft am 2026-12-08 auf einer cx23: kein Device,
+keine vmx/svm-Flags, `modprobe kvm_amd` scheitert). Ohne KVM laufen Android-Emulatoren nicht
+brauchbar. Betroffen sind contro-code und imap-mcp.
+
+Optionen:
+
+1. **Den heutigen dedizierten Host vorerst als Android-Host behalten.** Einfach, aber
+   dann bleibt der Host groß und die Kosten sinken kaum.
+2. **Gerätefarmen als Dienst**: Firebase Test Lab, AWS Device Farm, Genymotion SaaS.
+   Passt für automatisierte UI-Tests, weniger für interaktives Arbeiten.
+3. **GCP-VMs mit Nested Virtualization** als zweiter Compute-Provider hinter derselben
+   `ComputeProvider`-Schnittstelle.
+
+Offen ist, was contro-code und imap-mcp auf Android genau testen: automatisierte
+UI-Tests oder interaktives Arbeiten im Emulator. Davon hängt die Wahl ab.
+
+## Kosten
+
+Preise Stand 2026-12-08.
+
+<table>
+  <thead>
+    <tr><th>Posten</th><th>Preis</th><th>Bemerkung</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Heutiger Host (dediziert)</td><td>ca. 80 €/Monat</td><td>läuft immer, Platte voll</td></tr>
+    <tr><td>Hetzner Cloud cx43</td><td>0,0305 €/h</td><td>Startgröße der Arbeitsmaschine</td></tr>
+    <tr><td>Hetzner Cloud cx53</td><td>0,0563 €/h</td><td>16 shared vCPU, 32 GB</td></tr>
+    <tr><td>Hetzner Cloud ccx43</td><td>0,5263 €/h</td><td>16 dedizierte vCPU, 64 GB, nur für kurze schwere Läufe</td></tr>
+    <tr><td>Dediziert AX42</td><td>117,81 €/Monat brutto + 58,31 € Einrichtung</td><td>falls Android auf eigener Hardware bleiben muss</td></tr>
+    <tr><td>Möglicher künftiger Host</td><td>ca. 33 €/Monat</td><td>Cloud cx43 (ca. 19 €) + 200-GB-Volume (0,068 €/GB, ca. 14 €)</td></tr>
+  </tbody>
+</table>
+
+Zum Vergleich: Eine cx43 an 22 Arbeitstagen je 8 Stunden kostet etwa 5,40 € im Monat,
+eine cx53 etwa 9,90 €. Selbst mit mehreren aktiven Projekten liegt das deutlich unter
+dem, was ein großer Host rund um die Uhr kostet. Der Haken ist Android: Bleibt dafür ein
+dedizierter Server nötig, entfällt der Großteil der Ersparnis beim Host.
+
+## Schritte
+
+Schritt für Schritt, Projekt für Projekt. Bestehende Drones laufen weiter, bis ihr
+Projekt umgezogen ist; danach werden sie weggeworfen.
+
+1. **Compute umbauen** (in Arbeit): eine Maschine pro Projekt, `/work/<agent>`,
+   klein starten, Resize nach Dauerlast, Löschen am Stundenende, Budget, Rescue-Bundles.
+2. **Umgebungs-Image**, `hatchery env create <projekt>` und das Format der
+   Projektbeschreibung.
+3. **Credential-Weiterleitung per SSH** auf die Maschinen (Helper auf der Maschine,
+   `ssh -R`, Scope-Test).
+4. **Tailnet-Beitritt der Maschinen** mit ephemerem, getaggtem Pre-Auth-Key und ACLs.
+5. **Ein Projekt umziehen** (hatchery selbst oder ein kleines), danach contro-code.
+6. **Android-Weg entscheiden.**
+7. **Host verkleinern.**
+
+## Offene Fragen
+
+- **Android**: Was testen contro-code und imap-mcp genau? Welche der drei Optionen?
+- **Token-Laufzeit**: Reicht es, dass Tokens nach Sitzungsende noch bis zu einer Stunde
+  gelten, oder widerruft der creds-service sie aktiv?
+- **ACLs pro Projekt**: Ein Tag pro Projekt (Headscale-Policy muss bei jedem neuen
+  Projekt angepasst werden) oder ein gemeinsames Tag plus Regeln pro Knoten?
+- **Lokaler Checkout**: Nur per Anweisung "nicht bauen", oder zusätzlich eine harte
+  Plattenquote pro Umgebung (z. B. 5 bis 10 GB)?
+- **Zugang für Levin**: Bleibt SSH in die Umgebung über das Tailnet wie heute bei den
+  Drones, inklusive VS Code Remote?
+- **Mehrere Agents, eine Maschine**: Wie werden Ports und Docker-Compose-Projektnamen
+  zwischen `/work/agent-1` und `/work/agent-2` getrennt?
+- **Wohin mit Hermes-Agenten** (Uschi, Bob)? Sie laufen heute auch auf dem Host.

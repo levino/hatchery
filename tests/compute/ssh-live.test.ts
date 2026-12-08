@@ -9,11 +9,13 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { dockerHostUrl, gitSshCommand, sshExec, waitReady } from "../../src/compute/ssh.ts";
-import { rescueScript, workerUserData } from "../../src/compute/cloudinit.ts";
+import { dockerHostUrl, gitSshCommand, sshDownload, sshExec, waitReady } from "../../src/compute/ssh.ts";
+import { rescueScript, SAMPLE_SCRIPT, WORKDIR_HELPER, workdirHelperScript, workerUserData } from "../../src/compute/cloudinit.ts";
+import { parseSample } from "../../src/compute/load.ts";
 
 const live = process.env.HATCHERY_LIVE_SSH === "1";
 const host = process.env.HATCHERY_LIVE_SSH_HOST ?? "";
@@ -57,6 +59,9 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
   });
 
   test("cloud-init runcmd sets up /work and the ready marker; waitReady sees it", async () => {
+    // write_files part of cloud-init: the workdir helper
+    const w = await sshExec({ ...base, command: `cat > ${WORKDIR_HELPER} && chmod 755 ${WORKDIR_HELPER}`, stdin: workdirHelperScript() });
+    assert.equal(w.exitCode, 0, w.stderr);
     const ud = workerUserData({ publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7s0p4 x", hostId: "live" });
     const runcmd = ud
       .split("\n")
@@ -68,11 +73,30 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
       assert.equal(r.exitCode, 0, `${c}\n${r.stderr}`);
     }
     assert.equal(await waitReady({ ...base, timeoutSec: 10, intervalSec: 0.5 }), true);
-    const cfg = await sshExec({ ...base, command: "git config --system --get safe.directory; git -C /work config receive.denyCurrentBranch" });
-    assert.equal(cfg.stdout, "*\nupdateInstead\n");
+    const cfg = await sshExec({ ...base, command: "git config --system --get safe.directory; test -d /work && ! test -e /work/.git && echo plain" });
+    assert.equal(cfg.stdout, "*\nplain\n");
   });
 
-  test("git push to /work via GIT_SSH_COMMAND, then rescue", async () => {
+  test("hatchery-workdir: per-agent folder, idempotent, bad names refused", async () => {
+    const r = await sshExec({ ...base, command: "hatchery-workdir tester-1 && hatchery-workdir tester-1 && git -C /work/tester-1 config receive.denyCurrentBranch" });
+    assert.equal(r.stdout, "/work/tester-1\n/work/tester-1\nupdateInstead\n", r.stderr);
+    for (const bad of ["../x", ".git", "a/b"]) {
+      assert.equal((await sshExec({ ...base, command: `hatchery-workdir '${bad}'` })).exitCode, 2, bad);
+    }
+  });
+
+  test("load sample parses, lists the agent folders", async () => {
+    const r = await sshExec({ ...base, command: SAMPLE_SCRIPT });
+    assert.equal(r.exitCode, 0, r.stderr);
+    const p = parseSample(r.stdout, new Date());
+    assert.ok(p, r.stdout);
+    assert.ok(p.sample.cores >= 1);
+    assert.ok(p.sample.memUsedPct >= 0 && p.sample.memUsedPct <= 100, r.stdout);
+    assert.ok(p.sample.sshSessions >= 0, r.stdout);
+    assert.ok(p.workDirs.includes("tester-1"), r.stdout);
+  });
+
+  test("push to /work/<agent>, work on the machine, rescue bundle is small, downloads and fetches", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hc-live-"));
     try {
       const g = (...a: string[]) =>
@@ -81,21 +105,36 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
           env: { ...process.env, GIT_SSH_COMMAND: gitSshCommand(keyPath) },
         });
       g("init", "-q", "-b", "main");
+      writeFileSync(join(dir, "big.bin"), randomBytes(1024 * 1024));
       writeFileSync(join(dir, "f"), "1");
       g("add", "-A");
       g("commit", "-q", "-m", "pushed");
-      g("push", "-q", `${dockerHostUrl(host)}/work`, "main");
-      const f = await sshExec({ ...base, command: "cat /work/f; git -C /work log -1 --format=%s" });
+      assert.equal((await sshExec({ ...base, command: "hatchery-workdir lead" })).stdout, "/work/lead\n");
+      g("push", "-q", `${dockerHostUrl(host)}/work/lead`, "HEAD:main");
+      const f = await sshExec({ ...base, command: "cat /work/lead/f; git -C /work/lead log -1 --format=%s" });
       assert.equal(f.stdout, "1pushed\n");
 
-      // pushed commits have no remote-tracking ref on the machine -> rescued even when clean
-      await sshExec({ ...base, command: "echo dirty > /work/f; echo new > /work/n" });
+      // pushed and untouched: nothing to rescue
+      assert.equal((await sshExec({ ...base, command: rescueScript("live0") })).stdout, "");
+
+      await sshExec({ ...base, command: "cd /work/lead && echo dirty > f && echo new > n" });
       const r = await sshExec({ ...base, command: rescueScript("live1") });
       assert.equal(r.exitCode, 0, r.stderr);
-      assert.equal(r.stdout, "hatchery/rescue-live1\n");
-      g("fetch", "-q", `${dockerHostUrl(host)}/work`, "hatchery/rescue-live1");
-      assert.equal(g("show", "FETCH_HEAD:n"), "new\n");
-      assert.equal(g("log", "-1", "--format=%s", "FETCH_HEAD").trim(), "hatchery rescue live1");
+      const m = r.stdout.trim().match(/^bundle (\S+) lead$/);
+      assert.ok(m, r.stdout);
+      const local = join(dir, "..", `hc-live-${process.pid}.bundle`);
+      const bytes = await sshDownload({ ...base, remotePath: m[1], localPath: local });
+      try {
+        assert.equal(bytes, statSync(local).size);
+        assert.ok(bytes < 10_000, `bundle has ${bytes} bytes, the 1 MB history must not be in it`);
+        assert.match(readFileSync(local).subarray(0, 16).toString(), /^# v[23] git bundle/);
+        g("fetch", "-q", local, "refs/heads/*:refs/remotes/rescue/*");
+        assert.equal(g("show", "rescue/hatchery/rescue-live1:n"), "new\n");
+        assert.equal(g("show", "rescue/hatchery/rescue-live1:f"), "dirty\n");
+      } finally {
+        rmSync(local, { force: true });
+      }
+      await assert.rejects(sshDownload({ ...base, remotePath: "/nope", localPath: local }), /download of \/nope failed/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

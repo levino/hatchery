@@ -6,15 +6,15 @@
  * that echoes only the name the caller sent. All provider errors pass through
  * redact() before they reach a response or a log line.
  */
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statfsSync } from "node:fs";
-import { cpus, freemem, loadavg, tmpdir } from "node:os";
+import { readFileSync, statfsSync } from "node:fs";
+import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
-import { rescueScript, workerUserData, WORK_DIR } from "./cloudinit.ts";
+import { workerUserData, WORK_DIR, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
 import { labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
+import { machineStatus, type MachineStatus } from "./load.ts";
 import { budgetLeft, checkCreate, clampHours, costSoFar, filterOffers, spentToday } from "./policy.ts";
 import { LABEL, RequestError } from "./types.ts";
 import type { ComputeConfig, ComputeProvider, MachineRecord, Offer, ProviderMachine } from "./types.ts";
@@ -22,18 +22,8 @@ import { msg } from "../zerg.ts";
 
 export type Ssh = Pick<
   typeof SshModule,
-  "generateKeyPair" | "removeKeyPair" | "sshExec" | "waitReady" | "gitSshCommand" | "dockerHostUrl"
+  "generateKeyPair" | "removeKeyPair" | "sshExec" | "sshDownload" | "waitReady" | "gitSshCommand" | "dockerHostUrl"
 >;
-
-export interface GitResult {
-  code: number;
-  stdout: string;
-  stderr: string;
-}
-export type GitRunner = (
-  args: string[],
-  opts?: { cwd?: string; env?: Record<string, string>; timeoutSec?: number },
-) => Promise<GitResult>;
 
 export interface ComputeDeps {
   cfg: ComputeConfig;
@@ -43,10 +33,6 @@ export interface ComputeDeps {
   ssh: Ssh;
   socketDir: string;
   now?: () => Date;
-  /** Local git (host side) for resize/rescue transfers. Default: execFile("git"). */
-  git?: GitRunner;
-  /** git remote of a machine's /work. Default `ssh://root@<ip>/work`. */
-  workRemote?: (ip: string) => string;
   log?: (line: string) => void;
   /** 8 chars [a-z0-9] for machine names. */
   random?: () => string;
@@ -60,13 +46,16 @@ export interface ComputeDeps {
 }
 
 export interface CreateRequest {
-  type: string;
+  /** Default cfg.defaultType. */
+  type?: string;
   reason: string;
   max_hours?: number;
   agent?: string;
+  /** Create a new machine even though the drone has a work machine; the old one retires. */
+  force_new?: boolean;
 }
 
-export interface Machine {
+export interface Machine extends MachineStatus {
   name: string;
   type: string;
   cores: number;
@@ -96,6 +85,9 @@ export interface AdminRow {
   expiresAt: string;
   costEur: number;
   ready: boolean;
+  retiring?: boolean;
+  idleMinutes?: number;
+  load5?: number | null;
   /** "live" | "destroyed" | "foreign" (at the provider, not in the ledger) | "missing" (in the ledger, not at the provider) */
   state: string;
   destroyReason?: string;
@@ -104,10 +96,10 @@ export interface AdminRow {
 const OFFER_CACHE_MS = 10 * 60_000;
 const EXEC_DEFAULT_SEC = 600;
 const EXEC_MAX_SEC = 3600;
-const RESCUE_TIMEOUT_SEC = 300;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const RUN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const RESCUE_BRANCH_RE = /^hatchery\/rescue-[A-Za-z0-9_-]+$/;
+/** Users (runs) of a machine are forgotten after this long. */
+const USER_RETENTION_MS = 24 * 3_600_000;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -136,24 +128,6 @@ export function stamp(d: Date): string {
   return d.toISOString().replace(/[:.]/g, "-");
 }
 
-export const defaultGit: GitRunner = (args, opts = {}) =>
-  new Promise((resolve) => {
-    execFile(
-      "git",
-      args,
-      {
-        cwd: opts.cwd,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...(opts.env ?? {}) },
-        timeout: (opts.timeoutSec ?? 600) * 1000,
-        maxBuffer: 16 * 1024 * 1024,
-      },
-      (err, stdout, stderr) => {
-        const code = err ? (typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 1) : 0;
-        resolve({ code, stdout: String(stdout), stderr: String(stderr) || (err && code === 1 ? err.message : "") });
-      },
-    );
-  });
-
 /** Secrets that must never appear in a response or log line. */
 export function makeRedactor(cfg: ComputeConfig): (s: string, extra?: string[]) => string {
   const secrets = [cfg.hetznerToken].filter((s) => s.length >= 4);
@@ -174,17 +148,10 @@ function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function tail(s: string, n = 2000): string {
-  return s.length > n ? s.slice(-n) : s;
-}
 
 // ---------------------------------------------------------------------------
 // Shared low-level helpers (service + reaper)
 // ---------------------------------------------------------------------------
-
-export function workRemoteOf(deps: ComputeDeps, ip: string): string {
-  return deps.workRemote ? deps.workRemote(ip) : `${deps.ssh.dockerHostUrl(ip)}${WORK_DIR}`;
-}
 
 /**
  * Machines at the provider that belong to this host. The provider project may
@@ -221,56 +188,6 @@ export async function destroyRecord(deps: ComputeDeps, rec: MachineRecord, reaso
   return round2(costSoFar(updated, now));
 }
 
-/**
- * Runs rescueScript on the machine. Returns the rescue branch, null if there
- * was nothing to save; throws if the machine could not be reached.
- */
-export async function rescueOnMachine(
-  deps: ComputeDeps,
-  rec: MachineRecord,
-  ts: string,
-  opts: { connectTimeoutSec?: number; timeoutSec?: number } = {},
-): Promise<string | null> {
-  const r = await deps.ssh.sshExec({
-    host: rec.ip,
-    keyPath: rec.keyPath,
-    command: rescueScript(ts),
-    timeoutSec: opts.timeoutSec ?? RESCUE_TIMEOUT_SEC,
-    connectTimeoutSec: opts.connectTimeoutSec,
-  });
-  if (r.exitCode !== 0) {
-    throw new Error(`rescue on ${rec.name} failed (exit ${r.exitCode}): ${tail(r.stderr, 500).trim()}`);
-  }
-  const line = r.stdout.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "";
-  return RESCUE_BRANCH_RE.test(line) ? line : null;
-}
-
-async function git(deps: ComputeDeps, args: string[], opts: Parameters<GitRunner>[1], what: string, redactExtra: string[] = []) {
-  const r = await (deps.git ?? defaultGit)(args, opts);
-  if (r.code !== 0) {
-    throw new Error(`${what} failed: ${makeRedactor(deps.cfg)(tail(r.stderr, 500).trim(), redactExtra)}`);
-  }
-  return r;
-}
-
-/** Fetches `branch` from the machine's /work into a fresh host-side bare repo. Caller removes `dir`. */
-export async function fetchToScratch(deps: ComputeDeps, rec: MachineRecord, branch: string): Promise<string> {
-  const dir = mkdtempSync(join(tmpdir(), "hatchery-xfer-"));
-  try {
-    await git(deps, ["init", "--bare", "-q", dir], {}, "git init");
-    await git(
-      deps,
-      ["-C", dir, "fetch", "-q", workRemoteOf(deps, rec.ip), `+refs/heads/${branch}:refs/heads/${branch}`],
-      { env: { GIT_SSH_COMMAND: deps.ssh.gitSshCommand(rec.keyPath) } },
-      `git fetch from ${rec.name}`,
-    );
-    return dir;
-  } catch (err) {
-    rmSync(dir, { recursive: true, force: true });
-    throw err;
-  }
-}
-
 // ---------------------------------------------------------------------------
 
 export class ComputeService {
@@ -282,6 +199,8 @@ export class ComputeService {
   private readonly mutex = new Mutex();
   /** Machines between the budget check and their ledger record. */
   private readonly pending = new Map<string, MachineRecord>();
+  /** Per drone: the create that will become its work machine, so parallel creates share it. */
+  private readonly inflight = new Map<string, Promise<MachineRecord>>();
   private offerCache: { at: number; offers: Offer[] } | null = null;
 
   constructor(deps: ComputeDeps) {
@@ -304,7 +223,7 @@ export class ComputeService {
     return { ok: true };
   }
 
-  async hostStatus(_drone: string) {
+  async hostStatus(drone: string) {
     const [load1, load5] = loadavg();
     const cores = cpus().length;
     let diskFreeGb = 0;
@@ -329,6 +248,13 @@ export class ComputeService {
       memFreeGb: round1(freemem() / 1e9),
       runningDrones,
       liveMachines: this.deps.ledger.live().length,
+      // This drone's machines with load, billing and idle state (no keys).
+      machines: this.sorted(this.deps.ledger.liveForDrone(drone)).map((r) => ({
+        name: r.name,
+        type: r.type,
+        ready: !!r.readyAt,
+        ...this.statusOf(r),
+      })),
       spentTodayEur: b.spentTodayEur,
       budgetLeftEur: b.budgetLeftEur,
     };
@@ -370,6 +296,16 @@ export class ComputeService {
     return rec;
   }
 
+  private statusOf(rec: MachineRecord): MachineStatus {
+    const offered = this.offerCache ? new Set(filterOffers(this.offerCache.offers, this.cfg.limits).map((o) => o.type)) : undefined;
+    return machineStatus(rec, this.cfg, this.now(), offered);
+  }
+
+  /** The drone's work machine first, retiring ones after it, each group oldest first. */
+  private sorted(recs: MachineRecord[]): MachineRecord[] {
+    return [...recs].sort((a, b) => Number(!!a.retiring) - Number(!!b.retiring) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  }
+
   private view(rec: MachineRecord): Machine {
     let privateKey = "";
     try {
@@ -379,7 +315,6 @@ export class ComputeService {
     return {
       name: rec.name,
       type: rec.type,
-      cores: rec.cores,
       ramGb: rec.ramGb ?? 0,
       ip: rec.ip,
       sshUser: "root",
@@ -395,22 +330,85 @@ export class ComputeService {
       expiresAt: rec.expiresAt,
       ready: !!rec.readyAt,
       costEur: round2(costSoFar(rec, this.now())),
+      ...this.statusOf(rec),
     };
   }
 
   list(drone: string): { machines: Machine[] } {
-    return { machines: this.deps.ledger.liveForDrone(drone).map((r) => this.view(r)) };
+    return { machines: this.sorted(this.deps.ledger.liveForDrone(drone)).map((r) => this.view(r)) };
   }
 
-  async create(drone: string, run: string, req: CreateRequest): Promise<{ machine: Machine }> {
-    const rec = await this.createRecord(drone, run, req);
-    return { machine: this.view(rec) };
+  /** The drone's current work machine: live, ready, not retiring (newest if several). */
+  private workMachine(drone: string): MachineRecord | undefined {
+    return this.deps.ledger
+      .liveForDrone(drone)
+      .filter((m) => m.readyAt && m.ip && !m.retiring)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  }
+
+  /** Records that `run` (agent) uses the machine now: counts as busy, shows up in `agents`. */
+  private use(id: string, run: string | null, agent?: string): void {
+    const now = this.now();
+    try {
+      this.deps.ledger.modifyMachine(id, (m) => {
+        m.lastBusyAt = now.toISOString();
+        if (!run) return;
+        const cutoff = now.getTime() - USER_RETENTION_MS;
+        const users = (m.users ?? []).filter((u) => u.run !== run && Date.parse(u.at) >= cutoff);
+        const prev = m.users?.find((u) => u.run === run);
+        users.push({ run, agent: agent || prev?.agent || `run-${run.slice(0, 8)}`, at: now.toISOString() });
+        m.users = users;
+      });
+    } catch (err) {
+      if (!(err instanceof RequestError && err.status === 404)) throw err;
+    }
+  }
+
+  /**
+   * The drone's work machine. Without force_new an existing ready machine is
+   * handed out (`reused: true`) instead of creating one; parallel creates of
+   * one drone wait for the same machine. With force_new a new machine is
+   * created and the previous one retires (see resize).
+   */
+  async create(drone: string, run: string, req: CreateRequest): Promise<{ machine: Machine; reused: boolean; note?: string }> {
+    if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
+    if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
+    if (req.force_new !== undefined && typeof req.force_new !== "boolean") throw new RequestError("force_new must be a boolean", 400);
+    const agent = typeof req.agent === "string" ? req.agent : undefined;
+    if (!req.force_new) {
+      let existing = this.workMachine(drone);
+      if (!existing) {
+        const pending = this.inflight.get(drone);
+        if (pending) existing = await pending.catch(() => undefined);
+      }
+      if (existing) {
+        this.use(existing.id, run, agent);
+        const fresh = this.deps.ledger.machine(existing.id) ?? existing;
+        const wanted = req.type === undefined ? undefined : String(req.type);
+        const note =
+          `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
+          (wanted && wanted !== fresh.type
+            ? `You asked for ${wanted}, it is ${fresh.type}: call resize (only if the work is CPU/RAM-bound and upgradeSuggested), or create with force_new for a separate machine.`
+            : "");
+        return { machine: this.view(fresh), reused: true, note: note.trim() };
+      }
+    }
+    const p = this.createRecord(drone, run, req);
+    if (!req.force_new) {
+      this.inflight.set(drone, p);
+      p.catch(() => {}).finally(() => {
+        if (this.inflight.get(drone) === p) this.inflight.delete(drone);
+      });
+    }
+    const rec = await p;
+    return { machine: this.view(rec), reused: false };
   }
 
   private async createRecord(drone: string, run: string, req: CreateRequest): Promise<MachineRecord> {
-    if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
-    if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
-    if (typeof req.type !== "string" || !req.type) throw new RequestError("type is required (see GET /offers)", 400);
+    if (req.type !== undefined && (typeof req.type !== "string" || !req.type)) {
+      throw new RequestError("type must be a machine type from GET /offers", 400);
+    }
+    const type = req.type ?? this.cfg.defaultType;
     if (typeof req.reason !== "string" || !req.reason.trim()) {
       throw new RequestError("reason is required: say what the machine is for", 400);
     }
@@ -422,8 +420,15 @@ export class ComputeService {
     }
 
     const offers = await this.allOffers();
-    const offer = offers.find((o) => o.type === req.type);
-    if (!offer) throw new RequestError(`unknown machine type ${req.type} (see GET /offers)`, 400);
+    const offer = offers.find((o) => o.type === type);
+    if (!offer) {
+      throw new RequestError(
+        req.type === undefined
+          ? `the default type ${type} (compute.defaultType) is not offered here; pass a type from GET /offers`
+          : `unknown machine type ${type} (see GET /offers)`,
+        400,
+      );
+    }
     const hours = clampHours(this.cfg.limits, req.max_hours);
 
     const name = `hc-${droneSlug(drone)}-${(this.deps.random ?? randomName)()}`;
@@ -538,9 +543,19 @@ export class ComputeService {
       }
       throw new RequestError(`machine ${name} failed to boot: ${this.redact(errText(err))}; it was deleted`, 502);
     }
-    rec = this.deps.ledger.updateMachine(rec.id, { readyAt: this.now().toISOString() });
+    const readyAt = this.now().toISOString();
+    rec = this.deps.ledger.updateMachine(rec.id, { readyAt, lastBusyAt: readyAt });
+    this.use(rec.id, run, req.agent);
+    rec = this.deps.ledger.machine(rec.id) ?? rec;
     this.log(`${msg.workerReady} [${drone}] ${name} ${rec.ip}`);
 
+    // One work machine per drone: every other one retires (no longer handed
+    // out; the reaper deletes it once idle at the end of its paid hour).
+    for (const other of this.deps.ledger.liveForDrone(drone)) {
+      if (other.id === rec.id || other.retiring) continue;
+      this.deps.ledger.updateMachine(other.id, { retiring: true, retiredAt: readyAt });
+      this.log(`${msg.workerRetiring} [${drone}] ${other.name} (replaced by ${name})`);
+    }
     return rec;
   }
 
@@ -563,7 +578,11 @@ export class ComputeService {
     }
   }
 
-  async exec(drone: string, name: string, command: unknown, timeout?: unknown) {
+  /**
+   * Runs `command` as root. With `workdir` it runs in /work/<workdir>, which is
+   * created first (hatchery-workdir: a git repo that accepts pushes) if missing.
+   */
+  async exec(drone: string, name: string, command: unknown, timeout?: unknown, workdir?: unknown, run: string | null = null) {
     const rec = this.own(drone, name);
     if (typeof command !== "string" || !command.trim()) throw new RequestError("command is required", 400);
     let t = EXEC_DEFAULT_SEC;
@@ -574,69 +593,52 @@ export class ComputeService {
       if (timeout > EXEC_MAX_SEC) throw new RequestError(`timeout_sec is capped at ${EXEC_MAX_SEC}`, 400);
       t = timeout;
     }
+    if (workdir !== undefined && (typeof workdir !== "string" || !WORKDIR_RE.test(workdir))) {
+      throw new RequestError("workdir must be a folder name under /work: 1-64 chars [A-Za-z0-9._-], not starting with . or -", 400);
+    }
     if (!rec.readyAt || !rec.ip) throw new RequestError(`machine ${name} is not ready yet`, 409);
-    const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command, timeoutSec: t });
-    return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+    let script = command;
+    if (workdir !== undefined) {
+      const dir = `${WORK_DIR}/${workdir}`;
+      // Older machines have no helper: fall back to a plain directory.
+      script =
+        `if [ ! -d '${dir}' ]; then if command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
+        `else mkdir -p '${dir}' || exit 1; fi; fi\ncd '${dir}' || exit 1\n${command}`;
+    }
+    this.use(rec.id, run, typeof workdir === "string" ? workdir : undefined);
+    try {
+      const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command: script, timeoutSec: t });
+      return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+    } finally {
+      this.use(rec.id, run);
+    }
   }
 
-  async resize(drone: string, run: string, name: string, req: { type: string; reason?: string }) {
+  /**
+   * Moves the drone to a machine of another type: creates the new one (it
+   * becomes the work machine) and retires `name` and any other active one.
+   * Nothing is copied: agents push their branches to the new machine. The old
+   * machine stays reachable and is deleted by the reaper once idle at the end
+   * of its paid hour (or by an explicit destroy).
+   */
+  async resize(drone: string, run: string, name: string, req: { type: string; reason?: string; agent?: string }) {
     const old = this.own(drone, name);
     if (!req || typeof req.type !== "string" || !req.type) throw new RequestError("type is required (see GET /offers)", 400);
-    if (!old.readyAt || !old.ip) throw new RequestError(`machine ${name} is not ready yet`, 409);
-    const now = this.now();
-    const remainingH = (Date.parse(old.expiresAt) - now.getTime()) / 3_600_000;
-    const hours = Math.min(this.cfg.limits.maxHours, Math.max(1, Math.ceil(remainingH)));
-
+    if (req.type === old.type && !old.retiring) throw new RequestError(`${name} already is a ${old.type}`, 400);
     const next = await this.createRecord(drone, run, {
       type: req.type,
-      reason: req.reason?.trim() || `resize of ${name}: ${old.reason}`.slice(0, 500),
-      max_hours: hours,
-      agent: old.agent,
+      reason: (req.reason?.trim() || `resize of ${name}: ${old.reason}`).slice(0, 500),
+      agent: req.agent ?? old.agent,
+      force_new: true,
     });
-
-    let carried: string | null = null;
-    let scratch: string | undefined;
-    try {
-      carried = await rescueOnMachine(this.deps, old, stamp(now));
-      if (carried) {
-        const target = carried.replace(/^hatchery\/rescue-/, "hatchery/resize-");
-        scratch = await fetchToScratch(this.deps, old, carried);
-        await git(
-          this.deps,
-          ["-C", scratch, "push", "-q", workRemoteOf(this.deps, next.ip), `refs/heads/${carried}:refs/heads/${target}`],
-          { env: { GIT_SSH_COMMAND: this.deps.ssh.gitSshCommand(next.keyPath) } },
-          `git push to ${next.name}`,
-        );
-        const co = await this.deps.ssh.sshExec({
-          host: next.ip,
-          keyPath: next.keyPath,
-          command: `git -C ${WORK_DIR} checkout -q '${target}'`,
-          timeoutSec: 120,
-        });
-        if (co.exitCode !== 0) throw new Error(`checkout on ${next.name} failed: ${tail(co.stderr, 500).trim()}`);
-        carried = target;
-      }
-    } catch (err) {
-      await this.cleanupFailed(next, "resize-failed");
-      throw new RequestError(
-        `resize of ${name} failed while carrying work over: ${this.redact(errText(err))}. ${name} is kept; ${next.name} was deleted`,
-        502,
-      );
-    } finally {
-      if (scratch) rmSync(scratch, { recursive: true, force: true });
-    }
-
-    let oldCostEur: number | undefined;
-    try {
-      oldCostEur = await destroyRecord({ ...this.deps, log: this.log }, old, "resize");
-    } catch (err) {
-      console.error(`[compute] resize: deleting ${old.name} failed: ${this.redact(errText(err))}`);
-    }
+    const retired = this.deps.ledger.liveForDrone(drone).filter((m) => m.retiring).map((m) => m.name);
     this.log(`${msg.workerResized} [${drone}] ${old.name} -> ${next.name} (${next.type})`);
     return {
       machine: this.view(next),
-      carriedBranch: carried,
-      ...(oldCostEur !== undefined ? { oldCostEur } : { warning: `${old.name} could not be deleted yet; the reaper will retry` }),
+      retiring: retired,
+      note:
+        `${next.name} is now the drone's work machine. ${retired.join(", ")} keep${retired.length === 1 ? "s" : ""} running until idle at the end ` +
+        `of a paid hour: push your branches to ${next.name}:/work/<agent> now and continue there.`,
     };
   }
 
@@ -662,6 +664,9 @@ export class ComputeService {
       expiresAt: m.expiresAt,
       costEur: round2(costSoFar(m, now)),
       ready: !!m.readyAt,
+      ...(m.destroyedAt
+        ? {}
+        : { retiring: !!m.retiring, idleMinutes: machineStatus(m, this.cfg, now).idleMinutes, load5: m.samples?.at(-1)?.load5 ?? null }),
       state: m.destroyedAt ? "destroyed" : atProvider && !ids.has(m.id) ? "missing" : "live",
       ...(m.destroyReason ? { destroyReason: m.destroyReason } : {}),
     }));
@@ -693,6 +698,10 @@ export class ComputeService {
       hostId: this.cfg.hostId,
       location: this.cfg.location,
       image: this.cfg.image,
+      defaultType: this.cfg.defaultType,
+      idleMinutes: this.cfg.idleMinutes,
+      hourEndMinutes: this.cfg.hourEndMinutes,
+      upgradeAfterMinutes: this.cfg.upgradeAfterMinutes,
     };
   }
 
@@ -710,11 +719,4 @@ export class ComputeService {
     this.log(`${msg.workerForeign} ${pm.name} (manual)`);
     return { ok: true, costEur: 0 };
   }
-}
-
-/** Ensure `<socketDir>/<drone>/rescue` exists and return it. */
-export function rescueDir(socketDir: string, drone: string): string {
-  const d = join(socketDir, drone, "rescue");
-  mkdirSync(d, { recursive: true });
-  return d;
 }

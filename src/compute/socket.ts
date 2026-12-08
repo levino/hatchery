@@ -96,9 +96,9 @@ export class ComputeSocketManager {
       {
         method: "POST",
         pattern: /^\/machines\/([^/]+)\/exec$/,
-        handler: async ({ drone, params, body }) => {
+        handler: async ({ drone, run, params, body }) => {
           const b = await body();
-          return s.exec(drone, name(params[0]), b.command, b.timeout_sec);
+          return s.exec(drone, name(params[0]), b.command, b.timeout_sec, b.workdir, run);
         },
       },
       {
