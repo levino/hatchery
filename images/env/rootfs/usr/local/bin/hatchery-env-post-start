@@ -52,4 +52,7 @@ chown -R "$U:$U" "$CFG"
 runuser -u "$U" -- env CLAUDE_CONFIG_DIR="$CFG" HOME="$H" sh -c \
   'claude mcp get hatchery-compute >/dev/null 2>&1 || claude mcp add --scope user hatchery-compute -- /usr/local/bin/hatchery-compute-mcp >/dev/null' \
   || echo "WARNING: could not register the hatchery-compute MCP server"
+
+# --- devices.ios: `ssh ios-dev` to the iOS simulator VM (docs/devices.mdx) ---
+/usr/local/bin/hatchery-devices-setup "$U" || true
 exit 0

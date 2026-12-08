@@ -1,0 +1,221 @@
+# devices: iOS simulators for drones (`devices.ios`)
+
+Drones and environments run on Linux; real iOS Safari needs macOS. A macOS VM
+(`hatchery-ios-dev`, Xcode with iOS simulators, in the tailnet) serves every drone. With
+`devices.ios` enabled, the hatchery host gives each drone its own SSH key for that VM, so an
+agent in the drone can do
+
+```sh
+ssh ios-dev hatchery-sim open http://hatchery-org-app.levinkeller.local:5173/ --shot - > shot.png
+```
+
+without anybody setting up keys by hand. The dev server itself usually runs on the drone's work
+machine and is made reachable with the compute `forward` tool (docs/compute.mdx); Safari on the
+VM reaches it through the drone's tailnet name.
+
+## Pieces
+
+<table>
+  <thead>
+    <tr><th>Where</th><th>What</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>hatchery host (creds-service)</td><td><code>src/devices/ios.ts</code>: per-drone keypair, the drone's ssh config, and the sync of all drone keys into the VM's <code>authorized_keys</code> through one management key</td></tr>
+    <tr><td>drone / environment</td><td><code>/var/run/hatchery-sockets/devices/</code> (the drone's socket dir): <code>ios_ed25519</code>, <code>ssh_config</code>, <code>known_hosts</code>. The feature (1.16) and the env image install <code>/etc/ssh/ssh_config.d/hatchery-devices.conf</code>, which includes that <code>ssh_config</code>; post-start runs <code>hatchery-devices-setup</code></td></tr>
+    <tr><td>VM, user <code>sim</code></td><td><code>devices/ios/</code>: <code>hatchery-sim</code> (simulator helper), <code>hatchery-sim-shell</code> (forced command of drone keys), <code>hatchery-sim-keys</code> (forced command of the management key), <code>install.sh</code> (one-time setup)</td></tr>
+  </tbody>
+</table>
+
+## Host side: keys and sync
+
+On every drone/env start (Docker `start` event, and `recover()` when the service starts — the
+same places that create `compute.sock`) the service makes sure that
+`<socketDir>/<drone>/devices/` holds
+
+- `ios_ed25519` (+ `.pub`, comment `hatchery-drone:<drone>`): generated once, kept across
+  restarts. Owner: the owner of `<socketDir>/<drone>` (normally `levin`, uid 1000, the same
+  uid as the drone user), or 1000 if that directory belongs to root; mode 0600, so the drone's
+  ssh accepts it.
+- `ssh_config`: `Host ios-dev` (`hostAlias`) with `HostName`, `User sim`, `IdentityFile` (the
+  mounted key, then `~/.ssh/hatchery-devices/ios_ed25519`), `IdentitiesOnly`, `BatchMode`,
+  `UserKnownHostsFile` (the mounted `known_hosts`, then `~/.ssh/known_hosts`),
+  `StrictHostKeyChecking accept-new`. Owned by root, 0644: ssh accepts a root-owned included
+  file whatever the drone user's uid.
+- `known_hosts`: the VM's host key, copied from `<socketDir>/_devices/known_hosts`, which the
+  management connection fills on first contact (accept-new).
+
+Then it **syncs**: it lists every hatchery container (any state — a stopped drone keeps its key),
+and sends the complete list `<drone> <keytype> <base64>` to the VM as stdin of
+`ssh -i <manageKey> sim@<host> sync`. On the VM, the management key may only run
+`hatchery-sim-keys`, which rewrites the lines marked `hatchery-drone:<drone>` in
+`~sim/.ssh/authorized_keys` to exactly that set:
+
+```text
+restrict,command="/usr/local/bin/hatchery-sim-shell hatchery-org-app" ssh-ed25519 AAAA... hatchery-drone:hatchery-org-app
+```
+
+All other lines (the management key, anything added by hand) stay. Because each sync sends the
+full list, it is idempotent and a removed drone simply drops out: the `destroy` event
+(`hatchery slay`, `hatchery env rm`) deletes `<socketDir>/<drone>/devices/` and syncs. Syncs run
+one at a time (events in a row are folded into one ssh call) and never from an incomplete view:
+if Docker cannot be listed, or a drone's key cannot be read, nothing is sent.
+
+**VM offline** (shut down, Mac asleep, tailnet trouble): the drone side is ready anyway; the
+sync fails, is logged once, and is retried on the next start/destroy event and every
+`syncIntervalSec` (10 min). The same timer also runs `hatchery-sim reap` on the VM.
+
+### Configuration (`config.json`)
+
+```json
+"devices": {
+  "ios": {
+    "enabled": true,
+    "host": "100.64.0.15",
+    "user": "sim",
+    "hostAlias": "ios-dev",
+    "manageKey": "/sockets/_devices/ios_manage_ed25519"
+  }
+}
+```
+
+`enabled` must be `true`; `port` (22) and `syncIntervalSec` (600) are optional. `manageKey`
+defaults to `<socketDir>/_devices/ios_manage_ed25519` — inside the creds container
+`/sockets/_devices/...`, on the host `~/.hatchery/sockets/_devices/...`. That directory is in the
+socket dir root, never inside a drone's mount; any other path must be mounted into the creds
+container. The key is not in the repo. `config.json` is read once at start:
+`docker compose up -d --build creds` after changing it.
+
+## Drone side
+
+`/etc/ssh/ssh_config.d/hatchery-devices.conf` (installed by `install-common.sh`, so feature and
+env image both have it):
+
+```text
+Include /var/run/hatchery-sockets/devices/ssh_config
+```
+
+ssh skips an Include whose file does not exist, so drones without `devices.ios` are unaffected,
+and there is no race with the service: the file may appear after the drone started.
+`hatchery-devices-setup` (post-start of drones, and of environments as `node`) adds the same
+Include at the top of `~/.ssh/config` (for images whose ssh_config does not read
+`ssh_config.d`) and, only if the drone user does not own the mounted key, copies it to
+`~/.ssh/hatchery-devices/ios_ed25519` (0600). Drones built with an older feature get this with a
+rebuild, or by hand:
+
+```sh
+docker exec -u root <container> sh -c 'mkdir -p /etc/ssh/ssh_config.d && echo "Include /var/run/hatchery-sockets/devices/ssh_config" > /etc/ssh/ssh_config.d/hatchery-devices.conf'
+```
+
+## VM side
+
+### `hatchery-sim-shell` (forced command of drone keys)
+
+Sets `HATCHERY_DRONE=<drone>` (from `authorized_keys`, not from the client), puts
+`/usr/local/bin` on `PATH` (macOS sshd does not), appends one line per call to
+`~sim/.hatchery-sim/access.log` (time, drone, command; rotated at 1 MB) and runs
+`$SHELL -c "$SSH_ORIGINAL_COMMAND"`. So `ssh ios-dev hatchery-sim …`, `ssh ios-dev xcrun simctl
+…`, `scp`/`sftp` (sshd passes the sftp subsystem through the forced command) and `rsync` all
+work. `restrict` turns off port/agent/X11 forwarding and the pty; without a command the drone
+gets a hint and exit 1.
+
+### Trade-off: forced command vs. plain `restrict`
+
+Plain `restrict` (how contro-code was set up by hand) works, but the VM cannot tell drones apart:
+every drone would have to name its device itself, and the log shows only "sim". The forced
+command costs one small script and gives the VM the drone's identity, which `hatchery-sim` uses
+to pick the drone's own device, plus a per-drone log. It **does not sandbox**: the drone can
+still run any command as `sim`. All drones share that user, so a drone could touch another
+drone's simulators — or edit `~sim/.ssh/authorized_keys` (the management key needs it writable by
+`sim`). Isolation between drones on the VM is by convention (the skill, `hatchery-sim`
+defaults), not enforced. Enforcing it would need one macOS user per drone, or a separate key
+user owning a root-readable `AuthorizedKeysFile` — not worth it while all drones are Levin's.
+A tampered `authorized_keys` is repaired by the next sync for every `hatchery-drone:` line, but
+lines added outside that marker stay until someone removes them.
+
+### `hatchery-sim`
+
+POSIX sh (macOS has no `flock`; the same script is tested on Linux against a fake `xcrun`).
+State in `~sim/.hatchery-sim/`; limits in `/usr/local/etc/hatchery-sim.conf`.
+
+<table>
+  <thead>
+    <tr><th>Command</th><th>Does</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>device [--model M]</code></td><td>create-or-get the drone's device, print its UDID. Name: the drone without <code>hatchery-</code> (<code>hatchery-controrg-contro-code</code> → <code>controrg-contro-code</code>); another model than the default (<code>iPhone 17</code>) gets a suffix (<code>…-iphone-17-pro</code>)</td></tr>
+    <tr><td><code>boot</code></td><td>boot it; waits while the VM runs the maximum (see below)</td></tr>
+    <tr><td><code>open URL [--shot FILE|-] [--wait SEC]</code></td><td><code>simctl openurl</code> (Safari); with <code>--shot</code> a screenshot after SEC (3) seconds, under the same lock</td></tr>
+    <tr><td><code>shot [FILE|-]</code></td><td>PNG screenshot; prints the path (default <code>~/.hatchery-sim/shots/…</code>), or the PNG on stdout with <code>-</code></td></tr>
+    <tr><td><code>record start [FILE]</code> / <code>record stop [-]</code></td><td><code>simctl io recordVideo</code> in the background; stop sends SIGINT (that finalizes the .mov) and prints the path, or the video on stdout</td></tr>
+    <tr><td><code>shutdown</code>, <code>status</code></td><td>shut down; the drone's devices with state and idle time, and running/maximum on the VM</td></tr>
+    <tr><td><code>reap</code></td><td>shut down every running device unused for <code>HATCHERY_SIM_IDLE_MIN</code> (30) minutes</td></tr>
+  </tbody>
+</table>
+
+- **Locking:** every command on a device holds that device's lock (a `mkdir` lock with the
+  holder's pid; a lock whose holder is gone is taken over). Parallel agents of one drone queue
+  ("in use by another agent of this drone; waiting", up to 10 min). `open --shot` is one locked
+  step, so two agents cannot swap pages between `open` and `shot`.
+- **Cap:** at most `HATCHERY_SIM_MAX_BOOTED` (3; the VM has 6 cores / 16 GB) devices run at
+  once, counted over all of `sim`'s devices (booted, booting, shutting down). A boot beyond that
+  first reaps idle devices, then waits with a message and gives up after
+  `HATCHERY_SIM_WAIT_SEC` (900). Check and boot happen under one global lock.
+- **Idle shutdown:** each command stamps the device's last use. `reap` runs (1) from launchd
+  every 5 min (`/Library/LaunchDaemons/de.levinkeller.hatchery-sim-reap.plist`, as `sim` via
+  `launchctl asuser`), (2) from the host's 10-minute sync, (3) at the start of every
+  `hatchery-sim` call. Devices that are locked or recording are skipped; a device booted
+  outside `hatchery-sim` gets its idle clock started when `reap` first sees it.
+
+## One-time setup
+
+1. **Management key** on the hatchery host (once; never into the repo):
+
+   ```sh
+   mkdir -p ~/.hatchery/sockets/_devices && chmod 700 ~/.hatchery/sockets/_devices
+   ssh-keygen -t ed25519 -N '' -C hatchery-manage -f ~/.hatchery/sockets/_devices/ios_manage_ed25519
+   ```
+
+2. **VM** (as admin, from a checkout of this repo; `install.sh` is idempotent, run it again
+   after script changes):
+
+   ```sh
+   ssh -J dev admin@100.64.0.15 'rm -rf /tmp/hatchery-ios && mkdir /tmp/hatchery-ios'
+   scp -J dev devices/ios/* admin@100.64.0.15:/tmp/hatchery-ios/
+   ssh -J dev admin@100.64.0.15 "sudo sh /tmp/hatchery-ios/install.sh '<contents of ios_manage_ed25519.pub>'"
+   ```
+
+3. **Tailnet:** the creds container connects from the hatchery host (`levin-development`), not
+   from a drone. The Headscale ACL must allow that host to reach `hatchery-ios-dev:22` as well
+   (today only `hatchery@`/`tag:hatchery` → `hatchery-ios-dev:22`). Check:
+   `ssh -i ~/.hatchery/sockets/_devices/ios_manage_ed25519 sim@100.64.0.15 list` from the host
+   prints the drones with a line (empty at first) — anything else ("allowed: sync | list |
+   reap") means the key works but the command was wrong.
+
+4. **config.json** `devices.ios` as above, then `docker compose up -d --build creds`. The log
+   shows `devices.ios enabled: sim@100.64.0.15 as "ios-dev"` and, after the first sync,
+   `synced N drone key(s): added N removed 0 kept 0`.
+
+5. **Existing drones** built before 1.16 get the system include by hand (or with a rebuild):
+   the `docker exec` line under "Drone side". contro-code was set up by hand (`~/.ssh/hatchery-ios`,
+   a `Host ios-dev` block in `~/.ssh/config`, a plain `restrict` line on the VM). ssh reads
+   `~/.ssh/config` before the system include, so that block's key is tried first and the VM
+   sees no drone name. Once the managed key is synced: delete the `Host ios-dev` block and
+   `~/.ssh/hatchery-ios*` in the drone, check that `ssh ios-dev 'echo $HATCHERY_DRONE'` prints
+   the drone name, then remove the hand-made line from `~sim/.ssh/authorized_keys` on the VM.
+
+## Tests
+
+- `src/devices/ios.test.ts` (in `npm test`): config, keys and permissions, sync against the real
+  `hatchery-sim-keys` run locally (idempotency, removal, replaced keys, offline VM, no sync from
+  an incomplete view, serialization), input validation of `hatchery-sim-keys`, and the drone
+  side (`hatchery-devices-setup`, `ssh -G ios-dev`).
+- `src/devices/sim.test.ts` (in `npm test`): `hatchery-sim` and `hatchery-sim-shell` against
+  `tests/devices/fake-xcrun` — naming, open/shot, the device lock with parallel agents, stale
+  locks, the cap (wait, give up, reap first), reap, recording.
+- `tests/devices/run-ios-live.sh`: an sshd container with user `sim` and the real scripts plays the
+  VM; the creds-service code syncs over real ssh with the management key, then a "drone" uses
+  `ssh ios-dev` through the system include: forced command, `HATCHERY_DRONE`, binary stdout,
+  `scp` (sftp and `-O`), no forwarding, no shell, refused key after removal.
+
+Not covered by tests (macOS only): real `simctl` output and timing, `launchctl asuser` in the
+reap job, and `install.sh` itself.

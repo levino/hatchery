@@ -24,6 +24,8 @@ export interface Config {
   forgejo: Record<string, ForgejoHost>; // hostname -> config
   /** Raw "compute" block of config.json, validated by loadComputeConfig() (src/compute/config.ts). */
   compute?: unknown;
+  /** Raw "devices" block of config.json, validated by loadDevicesConfig() (src/devices/ios.ts). */
+  devices?: unknown;
 }
 
 function requireEnv(name: string): string {
@@ -51,6 +53,7 @@ export function loadConfig(): Config {
   const installations: Record<string, string> = {};
   const forgejo: Record<string, ForgejoHost> = {};
   let compute: unknown;
+  let devices: unknown;
 
   if (existsSync("config.json")) {
     const raw = JSON.parse(readFileSync("config.json", "utf-8"));
@@ -61,6 +64,7 @@ export function loadConfig(): Config {
       }
     }
     compute = raw.compute;
+    devices = raw.devices;
   }
 
   const hasGitHub = Object.keys(installations).length > 0;
@@ -80,6 +84,7 @@ export function loadConfig(): Config {
     dotfilesRepo: process.env.HATCHERY_DOTFILES_REPO || "",
     forgejo,
     compute,
+    devices,
   };
 }
 

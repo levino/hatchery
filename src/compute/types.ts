@@ -224,7 +224,7 @@ export interface LoadSample {
   load15: number;
   cores: number;
   memUsedPct: number;
-  /** Established SSH connections other than the sampler's own; -1 if unknown. */
+  /** SSH sessions running a command or shell (not `ssh -N` forwards), other than the sampler's own; -1 if unknown. */
   sshSessions: number;
   /** Cumulative oom_kill counter of the kernel (/proc/vmstat); -1 if unknown. */
   oomKills: number;

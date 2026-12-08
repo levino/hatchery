@@ -1,0 +1,41 @@
+#!/bin/sh
+# Forced command of a drone's key in ~sim/.ssh/authorized_keys:
+#
+#   restrict,command="/usr/local/bin/hatchery-sim-shell <drone>" ssh-ed25519 AAAA... hatchery-drone:<drone>
+#
+# Tells hatchery-sim which drone is calling (HATCHERY_DRONE), logs every call,
+# puts /usr/local/bin on PATH (macOS sshd does not) and then runs whatever the
+# drone asked for: `ssh ios-dev hatchery-sim shot -`, `ssh ios-dev xcrun simctl
+# list`, scp/sftp/rsync (sshd hands their server side over as
+# SSH_ORIGINAL_COMMAND too). It identifies and logs; it does not sandbox. All
+# drones share the user sim, so isolation between them is by convention (see
+# docs/devices.mdx, "Trade-off").
+drone=${1:-}
+case "$drone" in
+  "" | -* | *[!a-z0-9._-]*)
+    echo "hatchery-sim-shell: bad drone name in authorized_keys" >&2
+    exit 1
+    ;;
+esac
+HATCHERY_DRONE=$drone
+export HATCHERY_DRONE
+PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+STATE=${HATCHERY_SIM_STATE:-$HOME/.hatchery-sim}
+LOG="$STATE/access.log"
+mkdir -p "$STATE" 2>/dev/null
+cmd=${SSH_ORIGINAL_COMMAND:-}
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then mv -f "$LOG" "$LOG.1"; fi
+printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$drone" "$(printf '%s' "${cmd:-<no command>}" | tr '\n' ' ' | cut -c1-300)" >> "$LOG" 2>/dev/null
+
+if [ -z "$cmd" ]; then
+  cat >&2 <<'EOF'
+No interactive shell here (the key is restricted). Run commands directly:
+  ssh ios-dev hatchery-sim help
+  ssh ios-dev hatchery-sim open http://<drone>.levinkeller.local:<port> --shot - > shot.png
+  ssh ios-dev xcrun simctl list devices
+EOF
+  exit 1
+fi
+exec "${SHELL:-/bin/sh}" -c "$cmd"

@@ -1,0 +1,394 @@
+#!/bin/sh
+# hatchery-sim: iOS simulators for hatchery drones, on the macOS VM.
+#
+# Runs as the VM user `sim`, normally through the forced command of a drone's
+# key (hatchery-sim-shell sets HATCHERY_DRONE). Each drone gets its own
+# device(s), named after the drone; parallel agents of one drone queue on a
+# per-device lock; at most HATCHERY_SIM_MAX_BOOTED devices run at once (the VM
+# has 6 cores / 16 GB), a boot beyond that waits; devices idle for
+# HATCHERY_SIM_IDLE_MIN minutes are shut down (`reap`, run by launchd, by the
+# hatchery host's periodic sync and opportunistically by every call).
+#
+# POSIX sh on purpose: macOS has no flock(1), and the same script runs in the
+# Linux test container against a fake xcrun. Locks are mkdir directories with
+# the holder's pid; a lock whose holder is gone is taken over. Timestamps are
+# stored as epoch seconds in files (stat differs between macOS and Linux).
+#
+# Docs: docs/devices.mdx in the hatchery repo.
+set -u
+
+CONF=${HATCHERY_SIM_CONF:-/usr/local/etc/hatchery-sim.conf}
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+
+STATE=${HATCHERY_SIM_STATE:-$HOME/.hatchery-sim}
+MAX_BOOTED=${HATCHERY_SIM_MAX_BOOTED:-3}
+IDLE_MIN=${HATCHERY_SIM_IDLE_MIN:-30}
+MODEL_DEFAULT=${HATCHERY_SIM_MODEL:-iPhone 17}
+WAIT_SEC=${HATCHERY_SIM_WAIT_SEC:-900}
+LOCK_WAIT_SEC=${HATCHERY_SIM_LOCK_WAIT_SEC:-600}
+POLL_SEC=${HATCHERY_SIM_POLL_SEC:-5}
+SHOT_WAIT_SEC=${HATCHERY_SIM_SHOT_WAIT_SEC:-3}
+
+mkdir -p "$STATE/locks" "$STATE/used" "$STATE/devices" "$STATE/shots" "$STATE/rec" 2>/dev/null
+
+die() {
+  echo "hatchery-sim: $*" >&2
+  exit 1
+}
+say() { echo "hatchery-sim: $*" >&2; }
+now() { date +%s; }
+
+usage() {
+  cat <<'EOF'
+usage: hatchery-sim <command> [--model "iPhone 17"]
+  device              create-or-get this drone's device, print its UDID
+  boot                boot it (waits if the VM already runs the maximum)
+  open <url> [--shot FILE|-] [--wait SEC]
+                      open the URL in Safari; with --shot also take a
+                      screenshot after SEC seconds (default 3), atomically
+  shot [FILE|-]       screenshot (PNG); prints the path, or writes the PNG
+                      to stdout with "-":  ssh ios-dev hatchery-sim shot - > x.png
+  record start [FILE] start a screen recording (.mov)
+  record stop [-]     stop it; prints the path, or the video on stdout with "-"
+  shutdown            shut the device down
+  status              this drone's devices, and how many run on the VM
+  reap                shut down devices idle > HATCHERY_SIM_IDLE_MIN minutes
+Devices idle for 30 min are shut down by themselves; you need not shut down.
+EOF
+}
+
+# --- simctl output -----------------------------------------------------------
+
+# All devices of this user as "UDID<TAB>STATE<TAB>NAME", from the text output of
+# `xcrun simctl list devices` ("    Name (UDID) (State)"). Unavailable devices
+# (runtime gone) are skipped.
+sim_list() {
+  xcrun simctl list devices 2>/dev/null | awk '
+    /^--/ { unavail = ($0 ~ /Unavailable/); next }
+    unavail { next }
+    /unavailable/ { next }
+    {
+      line = $0
+      for (i = 1; i <= length(line); i++) {
+        if (substr(line, i, 1) != "(") continue
+        u = substr(line, i + 1, 36)
+        if (substr(line, i + 37, 1) != ")" || u !~ /^[0-9A-Fa-f-]+$/) continue
+        name = substr(line, 1, i - 1); sub(/^[ \t]+/, "", name); sub(/[ \t]+$/, "", name)
+        rest = substr(line, i + 38); sub(/^[ \t]*\(/, "", rest); sub(/\).*$/, "", rest)
+        print u "\t" rest "\t" name
+        break
+      }
+    }'
+}
+
+# States that occupy the VM (Booted, Booting, Shutting Down).
+running_list() { sim_list | awk -F '\t' '$2 != "Shutdown" && $2 != "Creating"'; }
+
+udid_of() { sim_list | awk -F '\t' -v n="$1" '$3 == n { print $1; exit }'; }
+state_of() { sim_list | awk -F '\t' -v u="$1" '$1 == u { print $2; exit }'; }
+
+# --- naming ------------------------------------------------------------------
+
+drone() {
+  [ -n "${HATCHERY_DRONE:-}" ] || die "HATCHERY_DRONE is not set (call me through ssh with a drone key, e.g. ssh ios-dev hatchery-sim ...)"
+  printf '%s' "$HATCHERY_DRONE"
+}
+
+# hatchery-controrg-contro-code -> controrg-contro-code; another model gets a suffix.
+device_name() {
+  short=$(drone | sed 's/^hatchery-//')
+  if [ "$MODEL" = "$MODEL_DEFAULT" ]; then
+    printf '%s' "$short"
+  else
+    printf '%s-%s' "$short" "$(printf '%s' "$MODEL" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+  fi
+}
+
+# --- locks -------------------------------------------------------------------
+
+HELD=""
+release_all() {
+  local l
+  for l in $HELD; do
+    [ "$(cat "$l/pid" 2>/dev/null)" = "$$" ] && rm -rf "$l"
+  done
+  HELD=""
+}
+trap 'release_all' EXIT
+trap 'release_all; exit 130' INT TERM HUP
+
+# lock <name> <wait-seconds> [message]: 0 = got it, 1 = timed out.
+lock() {
+  local l waited told holder
+  l="$STATE/locks/$1.lock"
+  waited=0
+  told=""
+  while :; do
+    if mkdir "$l" 2>/dev/null; then
+      echo "$$" > "$l/pid"
+      HELD="$HELD $l"
+      return 0
+    fi
+    holder=$(cat "$l/pid" 2>/dev/null)
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      # Holder is gone: take the lock over (rename first, so only one waiter wins).
+      mv "$l" "$l.stale.$$" 2>/dev/null && rm -rf "$l.stale.$$"
+      continue
+    fi
+    if [ -z "$holder" ] && [ "$waited" -ge 5 ]; then
+      # mkdir'ed but never got a pid (killed in between): stale too.
+      mv "$l" "$l.stale.$$" 2>/dev/null && rm -rf "$l.stale.$$"
+      continue
+    fi
+    [ "$waited" -ge "$2" ] && return 1
+    if [ -z "$told" ] && [ -n "${3:-}" ]; then
+      say "$3 (pid ${holder:-?}); waiting"
+      told=1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+unlock() {
+  local l
+  l="$STATE/locks/$1.lock"
+  [ "$(cat "$l/pid" 2>/dev/null)" = "$$" ] && rm -rf "$l"
+  HELD=$(printf '%s' "$HELD" | sed "s# $l##")
+}
+
+touch_used() { now > "$STATE/used/$1"; }
+
+recording() {
+  p=$(cat "$STATE/rec/$1.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null
+}
+
+# --- device lifecycle --------------------------------------------------------
+
+# Sets UDID and NAME for this drone's device (creating it if needed).
+ensure_device() {
+  NAME=$(device_name)
+  UDID=$(udid_of "$NAME")
+  if [ -z "$UDID" ]; then
+    UDID=$(xcrun simctl create "$NAME" "$MODEL" 2>"$STATE/create.err" | tr -d '[:space:]')
+    [ -n "$UDID" ] || die "could not create device \"$NAME\" ($MODEL): $(cat "$STATE/create.err")"
+    say "created $NAME ($MODEL) $UDID"
+  fi
+  printf '%s\n' "$(drone)" > "$STATE/devices/$UDID"
+}
+
+lock_device() {
+  lock "dev-$UDID" "$LOCK_WAIT_SEC" "$NAME is in use by another agent of this drone" \
+    || die "$NAME stayed busy for $LOCK_WAIT_SEC s; try again later"
+}
+
+# Boot UDID unless it is running; waits while MAX_BOOTED devices run.
+ensure_booted() {
+  st=$(state_of "$UDID")
+  case "$st" in
+    Booted) touch_used "$UDID"; return 0 ;;
+  esac
+  start=$(now)
+  told=""
+  while :; do
+    st=$(state_of "$UDID")
+    if [ "$st" = "Booted" ] || [ "$st" = "Booting" ]; then break; fi
+    lock boot 120 "another boot is in progress" || die "the boot lock stayed busy"
+    n=$(running_list | wc -l | tr -d ' ')
+    if [ "$n" -lt "$MAX_BOOTED" ]; then
+      touch_used "$UDID"
+      xcrun simctl boot "$UDID" 2>"$STATE/boot.err" || {
+        grep -q "current state: Booted" "$STATE/boot.err" || { unlock boot; die "boot failed: $(cat "$STATE/boot.err")"; }
+      }
+      unlock boot
+      break
+    fi
+    unlock boot
+    # Full: maybe somebody's device is idle long enough to go.
+    reap_idle >/dev/null
+    n=$(running_list | wc -l | tr -d ' ')
+    [ "$n" -lt "$MAX_BOOTED" ] && continue
+    if [ $(($(now) - start)) -ge "$WAIT_SEC" ]; then
+      die "the VM still runs $n/$MAX_BOOTED simulators after $WAIT_SEC s ($(running_list | cut -f3 | tr '\n' ',' | sed 's/,$//')); try again later"
+    fi
+    if [ -z "$told" ]; then
+      say "$n/$MAX_BOOTED simulators are running ($(running_list | cut -f3 | tr '\n' ',' | sed 's/,$//')); waiting for one to shut down (idle ones go after $IDLE_MIN min; giving up after $WAIT_SEC s)"
+      told=1
+    fi
+    sleep "$POLL_SEC"
+  done
+  # Wait until it is usable.
+  xcrun simctl bootstatus "$UDID" >/dev/null 2>&1 || true
+  touch_used "$UDID"
+}
+
+# Shut down every running device idle for IDLE_MIN minutes. Skips devices that
+# are locked (in use) or recording. Prints what it shut down.
+reap_idle() {
+  t=$(now)
+  limit=$((IDLE_MIN * 60))
+  running_list | while IFS="$(printf '\t')" read -r u st name; do
+    [ "$st" = "Booted" ] || continue
+    if [ ! -s "$STATE/used/$u" ]; then
+      # First seen running (booted outside hatchery-sim): its idle time starts now.
+      touch_used "$u"
+      continue
+    fi
+    last=$(cat "$STATE/used/$u" 2>/dev/null || echo "$t")
+    [ $((t - last)) -ge "$limit" ] || continue
+    recording "$u" && continue
+    if lock "dev-$u" 0; then
+      xcrun simctl shutdown "$u" >/dev/null 2>&1 && echo "shut down $name ($u), idle $(((t - last) / 60)) min"
+      unlock "dev-$u"
+    fi
+  done
+}
+
+# --- commands ----------------------------------------------------------------
+
+do_shot() {
+  out=$1
+  if [ "$out" = "-" ]; then
+    tmp="$STATE/shots/.stdout-$$.png"
+    xcrun simctl io "$UDID" screenshot "$tmp" >/dev/null 2>"$STATE/shot.err" || die "screenshot failed: $(cat "$STATE/shot.err")"
+    cat "$tmp"
+    rm -f "$tmp"
+  else
+    [ -n "$out" ] || out="$STATE/shots/$NAME-$(date +%Y%m%d-%H%M%S).png"
+    xcrun simctl io "$UDID" screenshot "$out" >/dev/null 2>"$STATE/shot.err" || die "screenshot failed: $(cat "$STATE/shot.err")"
+    echo "$out"
+  fi
+}
+
+MODEL=$MODEL_DEFAULT
+CMD=${1:-help}
+case "$CMD" in
+  reap | help | -h | --help) ;;
+  *) drone >/dev/null ;; # exits here, not in a $(...) subshell later
+esac
+[ $# -gt 0 ] && shift
+# --model may appear anywhere after the command.
+POS1="" POS2="" SHOT="" HAVE_SHOT="" WAIT=$SHOT_WAIT_SEC
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model) [ $# -ge 2 ] || die "--model needs a value"; MODEL=$2; shift 2 ;;
+    --model=*) MODEL=${1#--model=}; shift ;;
+    --shot) HAVE_SHOT=1; if [ $# -ge 2 ]; then SHOT=$2; shift 2; else SHOT=""; shift; fi ;;
+    --wait) [ $# -ge 2 ] || die "--wait needs seconds"; WAIT=$2; shift 2 ;;
+    *) if [ -z "$POS1" ]; then POS1=$1; elif [ -z "$POS2" ]; then POS2=$1; else die "too many arguments: $1"; fi; shift ;;
+  esac
+done
+
+# Opportunistic reap: cheap, and keeps the VM from filling up even if launchd
+# never runs it.
+case "$CMD" in
+  reap|help|-h|--help) ;;
+  *) reap_idle >/dev/null 2>&1 ;;
+esac
+
+case "$CMD" in
+  device)
+    ensure_device
+    echo "$UDID"
+    ;;
+  boot)
+    ensure_device
+    lock_device
+    ensure_booted
+    echo "booted $NAME $UDID"
+    ;;
+  open)
+    [ -n "$POS1" ] || die "usage: hatchery-sim open <url> [--shot FILE|-] [--wait SEC]"
+    ensure_device
+    lock_device
+    ensure_booted
+    xcrun simctl openurl "$UDID" "$POS1" 2>"$STATE/open.err" || die "openurl failed: $(cat "$STATE/open.err")"
+    touch_used "$UDID"
+    if [ -n "$HAVE_SHOT" ]; then
+      sleep "$WAIT"
+      do_shot "$SHOT"
+    else
+      echo "opened $POS1 on $NAME"
+    fi
+    touch_used "$UDID"
+    ;;
+  shot)
+    ensure_device
+    lock_device
+    ensure_booted
+    do_shot "$POS1"
+    touch_used "$UDID"
+    ;;
+  record)
+    ensure_device
+    case "$POS1" in
+      start)
+        lock_device
+        ensure_booted
+        recording "$UDID" && die "already recording on $NAME (hatchery-sim record stop)"
+        out=${POS2:-$STATE/rec/$NAME-$(date +%Y%m%d-%H%M%S).mov}
+        # Job control on: a background job of a script otherwise starts with
+        # SIGINT ignored, and SIGINT is how simctl is told to finish the file.
+        set -m
+        nohup xcrun simctl io "$UDID" recordVideo --force "$out" >"$STATE/rec/$UDID.log" 2>&1 </dev/null &
+        echo "$!" > "$STATE/rec/$UDID.pid"
+        set +m
+        echo "$out" > "$STATE/rec/$UDID.file"
+        sleep 1
+        recording "$UDID" || die "recording did not start: $(cat "$STATE/rec/$UDID.log")"
+        touch_used "$UDID"
+        echo "recording $NAME to $out (hatchery-sim record stop)"
+        ;;
+      stop)
+        recording "$UDID" || die "not recording on $NAME"
+        p=$(cat "$STATE/rec/$UDID.pid")
+        out=$(cat "$STATE/rec/$UDID.file")
+        kill -INT "$p" 2>/dev/null
+        i=0
+        while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i + 1)); done
+        if kill -0 "$p" 2>/dev/null; then
+          kill -TERM "$p" 2>/dev/null
+          say "recorder did not stop on SIGINT, terminated it; the video may be incomplete"
+        fi
+        rm -f "$STATE/rec/$UDID.pid"
+        touch_used "$UDID"
+        if [ "$POS2" = "-" ]; then cat "$out"; else echo "$out"; fi
+        ;;
+      *) die "usage: hatchery-sim record start [FILE] | record stop [-]" ;;
+    esac
+    ;;
+  shutdown)
+    ensure_device
+    lock_device
+    if [ "$(state_of "$UDID")" != "Shutdown" ]; then
+      xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
+    fi
+    echo "shut down $NAME"
+    ;;
+  status)
+    d=$(drone)
+    t=$(now)
+    n=$(running_list | wc -l | tr -d ' ')
+    echo "VM: $n/$MAX_BOOTED simulators running; idle ones shut down after $IDLE_MIN min"
+    sim_list | while IFS="$(printf '\t')" read -r u st name; do
+      [ "$(cat "$STATE/devices/$u" 2>/dev/null)" = "$d" ] || continue
+      last=$(cat "$STATE/used/$u" 2>/dev/null || echo "")
+      idle=""
+      [ -n "$last" ] && idle=" idle $(((t - last) / 60)) min"
+      rec=""
+      recording "$u" && rec=" recording"
+      echo "$name $u $st$idle$rec"
+    done
+    ;;
+  reap)
+    reap_idle
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

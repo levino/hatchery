@@ -268,6 +268,15 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
       assert.ok(ext, "container has an external IPv4");
       assert.equal(await fetch(ext!.address, port), "hello-from-machine\n", "bound to 0.0.0.0, not just localhost");
 
+      // A forward (ssh -N) is no activity for the load sampler; a session running something is.
+      const idle = parseSample((await sshExec({ ...base, command: SAMPLE_SCRIPT })).stdout, new Date());
+      assert.equal(idle?.sample.sshSessions, 0, "the forward does not count as an ssh session");
+      const holder = sshExec({ ...base, command: "sleep 4", timeoutSec: 30 });
+      await new Promise((r) => setTimeout(r, 1500));
+      const busyS = parseSample((await sshExec({ ...base, command: SAMPLE_SCRIPT })).stdout, new Date());
+      assert.equal(busyS?.sample.sshSessions, 1, "a running command counts");
+      await holder;
+
       const busy = await call({ action: "start", port, machine: name, remote_port: 8765 });
       assert.match(busy.text, /already forwarded/);
 

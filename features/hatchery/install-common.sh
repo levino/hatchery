@@ -237,3 +237,15 @@ install -m 755 "$HERE/hatchery-compute-mcp.mjs" /usr/local/bin/hatchery-compute-
 install -d -m 755 /usr/local/share/hatchery/skills/hatchery-compute
 install -m 644 "$HERE/skills/hatchery-compute/SKILL.md" /usr/local/share/hatchery/skills/hatchery-compute/SKILL.md
 
+
+# --- devices.ios: `ssh ios-dev` to the iOS simulator VM (docs/devices.mdx) ---
+# hatchery-creds writes key, ssh_config and known_hosts into the drone's socket
+# dir when the host has devices.ios enabled. ssh reads that ssh_config through
+# this system include (a missing file is simply skipped, so drones without the
+# feature are unaffected); hatchery-devices-setup, run at post-start, adds the
+# same Include to the user's ~/.ssh/config and copies the key if the drone user
+# cannot read the mounted one.
+install -m 755 "$HERE/hatchery-devices-setup" /usr/local/bin/hatchery-devices-setup
+mkdir -p /etc/ssh/ssh_config.d
+echo 'Include /var/run/hatchery-sockets/devices/ssh_config' > /etc/ssh/ssh_config.d/hatchery-devices.conf
+chmod 644 /etc/ssh/ssh_config.d/hatchery-devices.conf

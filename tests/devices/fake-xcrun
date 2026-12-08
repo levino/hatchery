@@ -1,0 +1,92 @@
+#!/bin/sh
+# Fake `xcrun simctl` for testing hatchery-sim on Linux. State in $FAKE_SIM_DIR:
+#   devices/<udid>   "<state>|<model>|<name>"
+#   calls            one line per call: "<epoch.ns> <pid> <args...>"
+# FAKE_OPEN_SLEEP / FAKE_BOOT_SLEEP slow openurl / boot down (lock tests).
+set -u
+D=${FAKE_SIM_DIR:-$HOME/.fake-sim}
+mkdir -p "$D/devices"
+[ "${1:-}" = simctl ] || { echo "fake xcrun: only simctl" >&2; exit 64; }
+shift
+echo "$(date +%s.%N) $$ $*" >> "$D/calls"
+
+set_state() {
+  f="$D/devices/$1"
+  [ -f "$f" ] || { echo "Invalid device: $1" >&2; exit 148; }
+  m=$(cut -d'|' -f2 "$f"); n=$(cut -d'|' -f3 "$f")
+  printf '%s|%s|%s\n' "$2" "$m" "$n" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+need() { [ -f "$D/devices/$1" ] || { echo "Invalid device: $1" >&2; exit 148; }; }
+
+case "${1:-}" in
+  list)
+    echo "== Devices =="
+    echo "-- iOS 26.5 --"
+    for f in "$D"/devices/*; do
+      [ -f "$f" ] || continue
+      case "$f" in *.tmp) continue ;; esac
+      u=$(basename "$f")
+      printf '    %s (%s) (%s) \n' "$(cut -d'|' -f3 "$f")" "$u" "$(cut -d'|' -f1 "$f")"
+    done
+    echo "-- Unavailable: com.apple.CoreSimulator.SimRuntime.iOS-17-0 --"
+    echo "    Old Phone (11111111-2222-3333-4444-555555555555) (Shutdown) (unavailable, runtime profile not found)"
+    ;;
+  create)
+    name=$2 model=$3
+    case "$model" in "iPhone 17" | "iPhone 17 Pro" | "iPad Air 11-inch (M3)") ;; *) echo "Invalid device type: $model" >&2; exit 162 ;; esac
+    u=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n' | tr 'a-f' 'A-F' | sed 's/^\(........\)\(....\)\(....\)\(....\)\(............\).*/\1-\2-\3-\4-\5/')
+    printf 'Shutdown|%s|%s\n' "$model" "$name" > "$D/devices/$u"
+    echo "$u"
+    ;;
+  boot)
+    need "$2"
+    if [ "$(cut -d'|' -f1 "$D/devices/$2")" = Booted ]; then
+      echo "Unable to boot device in current state: Booted" >&2
+      exit 149
+    fi
+    set_state "$2" Booting
+    sleep "${FAKE_BOOT_SLEEP:-0}"
+    set_state "$2" Booted
+    ;;
+  bootstatus)
+    need "$2"
+    ;;
+  shutdown)
+    need "$2"
+    if [ "$(cut -d'|' -f1 "$D/devices/$2")" = Shutdown ]; then
+      echo "Unable to shutdown device in current state: Shutdown" >&2
+      exit 149
+    fi
+    set_state "$2" Shutdown
+    ;;
+  openurl)
+    need "$2"
+    [ "$(cut -d'|' -f1 "$D/devices/$2")" = Booted ] || { echo "device not booted" >&2; exit 149; }
+    echo "$3" > "$D/url-$2"
+    sleep "${FAKE_OPEN_SLEEP:-0}"
+    echo "$(date +%s.%N) $$ openurl-done $2" >> "$D/calls"
+    ;;
+  io)
+    need "$2"
+    [ "$(cut -d'|' -f1 "$D/devices/$2")" = Booted ] || { echo "device not booted" >&2; exit 149; }
+    case "$3" in
+      screenshot)
+        printf 'PNG %s %s\n' "$2" "$(cat "$D/url-$2" 2>/dev/null)" > "$4"
+        echo "Wrote screenshot to: $4" >&2
+        ;;
+      recordVideo)
+        [ "$4" = --force ] && shift
+        out=$4
+        u=$1
+        trap 'echo "MOV $u" > "$out"; exit 0' INT TERM
+        echo "Recording started" >&2
+        while :; do sleep 0.1; done
+        ;;
+      *) exit 64 ;;
+    esac
+    ;;
+  *)
+    echo "fake simctl: unknown command ${1:-}" >&2
+    exit 64
+    ;;
+esac

@@ -17,6 +17,7 @@ import { reap, type ReapReport } from "./compute/reaper.ts";
 import { computeAdmin, handleComputeManagement } from "./compute/management.ts";
 import { RequestError } from "./compute/types.ts";
 import { JsonLineDecoder } from "./json-lines.ts";
+import { IosDevices, loadDevicesConfig } from "./devices/ios.ts";
 
 const config = loadConfig();
 
@@ -41,6 +42,18 @@ if (computeCfg && !computeCfg.enabled) console.log(msg.computeDisabled);
 if (compute) {
   console.log(`Compute enabled: host ${computeCfg!.hostId}, ${computeCfg!.location}`);
 }
+
+// --- devices.ios (optional, docs/devices.mdx): per-drone keys for the iOS simulator VM ---
+const iosCfg = loadDevicesConfig(config.devices, config.socketDir).ios;
+const ios = iosCfg?.enabled
+  ? new IosDevices({
+      cfg: iosCfg,
+      socketDir: config.socketDir,
+      // Every existing drone/env, running or not: a stopped drone keeps its key.
+      listDrones: async () => (await listDrones(docker)).map((d) => d.name).filter(Boolean),
+    })
+  : null;
+if (ios) console.log(`devices.ios enabled: ${iosCfg!.user}@${iosCfg!.host} as "${iosCfg!.hostAlias}"`);
 
 let reaping = false;
 /** One reap at a time, whether from the timer or from `hatchery compute reap`. */
@@ -98,11 +111,14 @@ async function recover() {
       console.error(`Recovery failed [${d.name}]:`, err instanceof Error ? err.message : err);
     }
   }
+  // Keys for every existing drone (also stopped ones), then one sync with the VM.
+  ios?.requestSync(0);
 }
 
 function recoverDrone(d: Drone) {
   if (d.state === "running" && d.repo) {
     cm?.createSocket(d.name);
+    void ios?.onStart(d.name);
     const info = readRepoInfo(config.socketDir, d.name);
     if (info && info.provider === "forgejo" && info.host) {
       const forgejoHost = config.forgejo[info.host];
@@ -138,6 +154,7 @@ function onDockerEvent(raw: unknown) {
     if (event.Action === "start") {
       const repo = event.Actor!.Attributes![LABEL_REPO] ?? "";
       cm?.createSocket(droneName);
+      void ios?.onStart(droneName);
       const info = readRepoInfo(config.socketDir, droneName);
 
       if (info && info.provider === "forgejo" && info.host) {
@@ -158,6 +175,9 @@ function onDockerEvent(raw: unknown) {
       sm.removeSocket(droneName);
       pm.removeProxy(droneName);
       cm?.removeSocket(droneName);
+    } else if (event.Action === "destroy") {
+      // slay / env rm: the drone's line leaves the VM's authorized_keys.
+      ios?.onDestroy(droneName);
     }
   } catch (err) {
     console.error(`Docker event ${event.Action} [${droneName}] not handled:`, err instanceof Error ? err.message : err);
@@ -304,6 +324,7 @@ process.on("SIGINT", () => {
   sm.shutdown();
   pm.shutdown();
   cm?.shutdown();
+  ios?.stop();
   mgmtServer?.close();
   process.exit(0);
 });
@@ -322,6 +343,7 @@ mgmtServer = startManagementSocket();
 await watchEvents();
 scheduleReaper(30_000);
 compute?.resumeBooting();
+ios?.startTimer();
 
 // From here on, one failing handler (an event, a request, a timer) must not
 // take every drone's credentials down with it: log and keep serving.

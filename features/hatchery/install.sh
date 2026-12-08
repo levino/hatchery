@@ -197,6 +197,9 @@ if [ -e /var/run/hatchery-sockets/compute.sock ]; then
     || echo "WARNING: could not install the hatchery-compute skill"
 fi
 
+# devices.ios: `ssh ios-dev` (iOS simulator VM), if the host enabled it. Never fatal.
+[ -x /usr/local/bin/hatchery-devices-setup ] && /usr/local/bin/hatchery-devices-setup || true
+
 # Ensure a fallback DNS is present so tailscale up can resolve the Headscale hostname
 # even when 100.100.100.100 (Tailscale MagicDNS) is the primary nameserver and offline.
 if grep -q "^nameserver 100.100.100.100" /etc/resolv.conf 2>/dev/null; then

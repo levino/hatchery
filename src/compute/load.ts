@@ -8,8 +8,9 @@
  *
  * Definitions (also in docs/compute.mdx):
  *   busy            a sample with load1 >= 0.2 * cores, or with an SSH session
- *                   other than the sampler's own (an agent's ssh, a running exec,
- *                   a DOCKER_HOST=ssh:// command); or a create/exec call through
+ *                   running something other than the sampler (an agent's ssh, a
+ *                   running exec, a DOCKER_HOST=ssh:// command; NOT a port forward,
+ *                   `ssh -N`, which runs nothing); or a create/exec call through
  *                   the service (start and end of an exec)
  *   lastBusyAt      the latest of those moments (readyAt before the first one)
  *   idleMinutes     whole minutes since lastBusyAt
@@ -125,7 +126,7 @@ export interface MachineStatus {
   atLimitMinutes: number;
   memUsedPct: number | null;
   oomKills60m: number;
-  /** SSH sessions on the machine at the last sample (other than the sampler). */
+  /** SSH sessions running a command or shell at the last sample (other than the sampler; port forwards don't count). */
   sshSessions: number | null;
   sampledAt: string | null;
   paidUntil: string;

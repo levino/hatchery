@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { backgroundScript, rescueScript, workdirHelperScript, workerUserData } from "./cloudinit.ts";
+import { backgroundScript, rescueScript, SAMPLE_SCRIPT, workdirHelperScript, workerUserData } from "./cloudinit.ts";
+import { parseSample } from "./load.ts";
 import { nodeHelperScript } from "./toolchain.ts";
 import { forwardFiles } from "./forward.ts";
 
@@ -418,4 +419,38 @@ describe("backgroundScript (run locally with sh)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("load sample: ssh counts sessions that run something, not port forwards (ssh -N)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hc-ps-"));
+  try {
+    // Process table: listener, a forward (sshd-session without child), the sampler's
+    // own session, an agent's exec, an old-style sshd session with a shell, sftp.
+    const table = [
+      "1 0 systemd",
+      "100 1 sshd",
+      "200 100 sshd-session", // [priv] of the forward
+      "201 200 sshd-session", // forward: no child
+      "300 100 sshd-session",
+      "301 300 sshd-session", // sampler session
+      "302 301 bash", // the sampler
+      "303 302 ps",
+      "400 100 sshd",
+      "401 400 sshd",
+      "402 401 sleep", // an agent's exec (bash -c exec'd it)
+      "500 100 sshd",
+      "501 500 sshd",
+      "502 501 sftp-server",
+      "700 100 bash", // an orphan adopted by sshd as PID 1 (container): no session
+      "701 700 sleep",
+      "600 1 dockerd",
+      "601 600 containerd-shim",
+    ].join("\n");
+    writeFileSync(join(dir, "ps"), `#!/bin/sh\nprintf '%s\\n' '${table.replace(/\n/g, "' '")}'\n`, { mode: 0o755 });
+    const out = execFileSync("sh", ["-c", SAMPLE_SCRIPT], { encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+    assert.match(out, /^ssh 3$/m, out);
+    assert.equal(parseSample(out, new Date())?.sample.sshSessions, 2, "minus the sampler");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

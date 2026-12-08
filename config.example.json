@@ -37,5 +37,13 @@
       ],
       "domain": "example.local"
     }
+  },
+  "devices": {
+    "ios": {
+      "enabled": true,
+      "host": "100.64.0.15",
+      "user": "sim",
+      "hostAlias": "ios-dev"
+    }
   }
 }

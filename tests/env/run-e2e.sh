@@ -79,7 +79,8 @@ cat > "$TMP/cfg/config.json" <<'EOF'
   "installations": { "e2e-org": "111" },
   "compute": {
     "tailnet": { "enabled": true, "headscaleUrl": "http://hs:8080", "user": "hatchery", "admins": ["hatchery@"] }
-  }
+  },
+  "devices": { "ios": { "enabled": true, "host": "192.0.2.1", "user": "sim", "hostAlias": "ios-dev" } }
 }
 EOF
 docker run --rm -v "$REPO":/app -v "$TMP/cfg":/cfg -w /cfg -e HOME=/tmp \
@@ -135,6 +136,11 @@ check "CLAUDE.md for agents" "docker exec -u node $ENV_C grep -q 'Do not install
 check "hatchery-compute skill installed" "docker exec -u node $ENV_C test -f /workspaces/worktrees/.claude/skills/hatchery-compute/SKILL.md"
 check "hatchery-compute MCP registered (user scope)" "docker exec -u node $ENV_C sh -c 'grep -q hatchery-compute-mcp /workspaces/worktrees/.claude/.claude.json'"
 check "env CLAUDE_CONFIG_DIR in ssh/login shells" "docker exec -u node $ENV_C bash -lc 'test \"\$CLAUDE_CONFIG_DIR\" = /workspaces/worktrees/.claude'"
+# devices.ios: the VM (192.0.2.1, TEST-NET) is unreachable and there is no management key,
+# so the sync fails; the env side must be ready regardless.
+check "devices.ios: key for the env, owned by node, 0600" "for i in \$(seq 1 20); do docker exec -u node $ENV_C sh -c 'test -O /var/run/hatchery-sockets/devices/ios_ed25519 && [ \$(stat -c %a /var/run/hatchery-sockets/devices/ios_ed25519) = 600 ]' && exit 0; sleep 0.5; done; false"
+check "devices.ios: ssh ios-dev resolves to the VM with that key (system include)" "docker exec -u node $ENV_C ssh -G ios-dev | grep -qx 'hostname 192.0.2.1' && docker exec -u node $ENV_C ssh -G ios-dev | grep -qx 'identityfile /var/run/hatchery-sockets/devices/ios_ed25519'"
+check "devices.ios: post-start put the Include into node's ~/.ssh/config" "docker exec -u node $ENV_C sh -c 'head -1 ~/.ssh/config' | grep -qx 'Include /var/run/hatchery-sockets/devices/ssh_config'"
 check "env: local git/gh token through creds.sock" "docker exec -u node $ENV_C sh -c 'hatchery-token repo=e2e-org/allowed | grep -q ^ghs_e2e'"
 check "env: scope enforced locally (403)" "docker exec -u node $ENV_C sh -c 'hatchery-token repo=other-org/x 2>&1 | grep -q \"HTTP 403\"'"
 
@@ -214,6 +220,7 @@ check "repo connect by project name" "cli repo connect e2e e2e-org/third >/dev/n
 check "still in the tailnet after restart (state in the socket dir)" "for i in \$(seq 1 20); do docker exec $ENV_C sh -c 'tailscale status --json | grep -q \"\\\"BackendState\\\": \\\"Running\\\"\"' && exit 0; sleep 0.5; done; false"
 cli env rm e2e >/dev/null
 check "rm removes the container, keeps the project" "[ -z \"\$(docker ps -aq --filter label=hatchery.drone=hatchery-env-e2e)\" ] && [ -f $HOMEDIR/.hatchery/projects/e2e/projekt.md ]"
+check "devices.ios: the env's key is deleted on rm" "for i in \$(seq 1 20); do [ -e $SOCKDIR/hatchery-env-e2e/devices ] || exit 0; sleep 0.5; done; false"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $FAILS check(s) failed"; docker logs "$P-creds" 2>&1 | tail -20; exit 1; fi

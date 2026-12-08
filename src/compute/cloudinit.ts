@@ -233,7 +233,7 @@ export function workerUserData(opts: {
 /**
  * Load sample, run by the reaper every cycle. One `key values...` line each:
  *   load <1> <5> <15> | cores <n> | mem <totalMB> <availableMB> |
- *   ssh <established :22 connections, incl. this one> | oom <kernel oom_kill counter> |
+ *   ssh <SSH sessions running something (not ssh -N), incl. this one> | oom <kernel oom_kill counter> |
  *   work <folder>   (one per directory in /work)
  * Parsed by parseSample() in load.ts; missing lines mean "unknown".
  */
@@ -241,7 +241,14 @@ export const SAMPLE_SCRIPT = [
   'read l1 l5 l15 _ < /proc/loadavg && echo "load $l1 $l5 $l15"',
   'echo "cores $(nproc)"',
   "free -m | awk '/^Mem:/{print \"mem\", $2, $7}'",
-  "if command -v ss >/dev/null 2>&1; then echo \"ssh $(ss -tn state established '( sport = :22 )' | tail -n +2 | wc -l)\"; fi",
+  // SSH sessions that run something: processes that are no sshd themselves
+  // (a shell, an exec'd command, sftp-server, `docker system dial-stdio`) whose
+  // parent is a per-connection sshd (sshd / sshd-session, itself the child of an
+  // sshd). A port forward (`ssh -N`, the shim's `forward`) opens no session and
+  // has no such child, so a forgotten forward does not keep the machine "busy".
+  // Requiring an sshd grandparent skips orphans adopted by an sshd running as
+  // PID 1 (containers). The sampler counts itself (parse: -1).
+  "ps -eo pid=,ppid=,comm= | awk '{ c[$1] = $3; p[$1] = $2 } END { n = 0; for (i in p) if (c[i] !~ /^sshd/ && c[p[i]] ~ /^sshd/ && c[p[p[i]]] ~ /^sshd/) n++; print \"ssh\", n }'",
   "awk '$1==\"oom_kill\"{print \"oom\", $2}' /proc/vmstat 2>/dev/null",
   `[ -d ${WORK_DIR} ] && find ${WORK_DIR} -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf 'work %f\\n' 2>/dev/null`,
   "exit 0",

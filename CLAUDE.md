@@ -50,6 +50,8 @@ See [README.md](README.md) for full architecture docs.
 | `src/env/` | hatchery v2 environments: `env.ts` (CLI, container), `project.ts` (projekt.md, names) |
 | `src/compute/forward.ts` | Machine side of credential forwarding (helper, gh wrapper, sshd config) via cloud-init |
 | `src/compute/tailnet.ts` | Headscale API client, tagged pre-auth keys, join commands, `compute acl` |
+| `src/devices/ios.ts` | `devices.ios`: per-drone keys for the iOS simulator VM, synced into its `authorized_keys` via one management key ([docs/devices.mdx](docs/devices.mdx)) |
+| `devices/ios/` | VM side: `hatchery-sim` (simulator helper), forced commands `hatchery-sim-shell` / `hatchery-sim-keys`, `install.sh` |
 | `images/env/` | Uniform environment image (`build.sh`); `tests/env/run-e2e.sh` tests it end to end |
 | `features/hatchery/install.sh` | Devcontainer feature: SSH keys, Tailscale, dev tools (zellij + Claude Code), fallback Claude `CLAUDE.md` |
 | `features/hatchery/install-common.sh` | Shared by the feature and `images/env`: credential helper, gh wrapper, Claude auth (connect-claude), compute MCP + skill |

@@ -232,6 +232,9 @@ machine, remote port, supervisor and ssh pid, restarts), written under a lock di
 After a resize the notice tells the agent to start its forwards again on the new machine;
 the host side knows nothing about forwards.
 
+To look at such a forward in real iOS Safari, the drone's `ssh ios-dev` (docs/devices.mdx) opens
+`http://<drone>.<tailnet domain>:<port>` on the iOS simulator VM.
+
 **Tailnet join is optional.** `compute.tailnet` (Headscale pre-auth keys, see
 hatchery-v2) still works, but is off unless the block says `"enabled": true`. With it,
 `list` shows `tailnetHost` and services are reachable directly as well.
@@ -239,7 +242,9 @@ hatchery-v2) still works, but is off unless the block says `"enabled": true`. Wi
 ## Load, billing and idle view
 
 The reaper samples every live, ready machine once per cycle (5 min) over SSH:
-`/proc/loadavg`, `nproc`, `free -m`, established SSH connections on :22, the kernel's
+`/proc/loadavg`, `nproc`, `free -m`, SSH sessions that run something (processes whose parent
+is a per-connection `sshd`/`sshd-session` and which are no sshd themselves: a shell, an exec, sftp, `docker
+system dial-stdio`; a port forward, `ssh -N`, runs nothing and does not count), the kernel's
 `oom_kill` counter and the folders in `/work`. The last 24 samples (2 h) are kept in the
 ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machine:
 
@@ -251,9 +256,9 @@ ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machi
     <tr><td><code>cores, load1, load5, load15</code></td><td>from the newest sample (<code>null</code> before the first one, see <code>sampledAt</code>)</td></tr>
     <tr><td><code>loadAvg60m</code></td><td>mean load5 of the samples of the last 60 min</td></tr>
     <tr><td><code>atLimitMinutes</code></td><td>how long load5 ≥ cores has held without a break: from the first of the consecutive at-limit samples to the newest, + 5 (load5 covers the 5 min before a sample). 0 if the newest sample is below the limit or older than 15 min; a gap of more than 15 min between samples breaks the streak</td></tr>
-    <tr><td><code>memUsedPct, oomKills60m, sshSessions</code></td><td>memory in use (total − available), OOM kills in the last 60 min, SSH sessions other than the sampler's own</td></tr>
+    <tr><td><code>memUsedPct, oomKills60m, sshSessions</code></td><td>memory in use (total − available), OOM kills in the last 60 min, SSH sessions running something other than the sampler (port forwards excluded)</td></tr>
     <tr><td><code>paidUntil, minutesLeftInPaidHour</code></td><td><code>createdAt</code> + billed (started) hours, and the minutes until then</td></tr>
-    <tr><td><code>idleMinutes</code></td><td>whole minutes since the machine was last <em>busy</em>: a create/exec through the service (start and end of an exec), or a sample with load1 ≥ 0.2 × cores or with an SSH session other than the sampler's (an agent's <code>ssh</code>, a running exec, a <code>DOCKER_HOST=ssh://</code> command). Before the first of those: since <code>readyAt</code></td></tr>
+    <tr><td><code>idleMinutes</code></td><td>whole minutes since the machine was last <em>busy</em>: a create/exec through the service (start and end of an exec), or a sample with load1 ≥ 0.2 × cores or with an SSH session other than the sampler's that runs something (an agent's <code>ssh</code>, a running exec, a <code>DOCKER_HOST=ssh://</code> command). A <code>forward</code> (<code>ssh -N</code>) does not count: a forgotten forward must not keep the machine alive until it expires. Before the first of those: since <code>readyAt</code></td></tr>
     <tr><td><code>agents</code></td><td>agents (runs) that got the machine from <code>create</code> or ran <code>exec</code> on it in the last 15 min (name from <code>agent</code>, else the exec <code>workdir</code>, else <code>run-…</code>). Plain <code>ssh</code> from Bash is not attributed</td></tr>
     <tr><td><code>workDirs</code></td><td>folders in <code>/work</code> at the last sample</td></tr>
     <tr><td><code>upgradeSuggested, upgradeReason, suggestedType</code></td><td><code>atLimitMinutes ≥ upgradeAfterMinutes</code> or <code>oomKills60m ≥ 2</code>; next type on the path above that is offered</td></tr>
