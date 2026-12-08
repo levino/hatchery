@@ -1,0 +1,22 @@
+#!/bin/sh
+# hatchery environment: ssh with credential forwarding to work machines.
+#
+# Every ssh connection gets its own session id. /etc/ssh/ssh_config.d/hatchery.conf
+# forwards the env's creds-forward.sock to hc-* machines as
+# /run/hatchery/creds-<session>.sock, so concurrent sessions never replace each
+# other's socket. When this ssh exits, a detached watcher tells the creds-service
+# (POST /session/end), which revokes every token the session handed out.
+S=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+HATCHERY_SSH_SESSION=$S
+export HATCHERY_SSH_SESSION
+CREDS=/var/run/hatchery-sockets/creds.sock
+if [ -S "$CREDS" ]; then
+  P=$$
+  (
+    trap '' HUP INT TERM
+    # exec below keeps our pid: it is ssh's pid from then on.
+    while kill -0 "$P" 2>/dev/null; do sleep 2; done
+    curl -s -m 20 -X POST --unix-socket "$CREDS" "http://localhost/session/end?session=$S"
+  ) </dev/null >/dev/null 2>&1 &
+fi
+exec /usr/bin/ssh "$@"

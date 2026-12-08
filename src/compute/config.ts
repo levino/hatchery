@@ -9,6 +9,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { labelValue } from "./hetzner.ts";
 import type { ComputeConfig, Limits } from "./types.ts";
+import { loadTailnetConfig } from "./tailnet.ts";
 
 export const DEFAULT_LIMITS: Limits = {
   dailyBudgetEur: 20,
@@ -125,5 +126,6 @@ export function loadComputeConfig(
     upgradeAfterMinutes: num(raw, "upgradeAfterMinutes", "", 45),
     rescueRetentionDays: num(raw, "rescueRetentionDays", "", 7),
     rescueMaxMbPerDrone: num(raw, "rescueMaxMbPerDrone", "", 2048),
+    tailnet: loadTailnetConfig(raw.tailnet, env),
   };
 }

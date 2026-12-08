@@ -150,6 +150,28 @@ The worktree lives alongside the main clone on the host filesystem, surviving co
 | `hatchery unburrow <org/repo>` | Start a stopped drone |
 | `hatchery slay <org/repo>` | Remove a drone permanently |
 
+## hatchery v2: project environments
+
+Instead of one devcontainer drone per repo, a project gets an **environment**: a small container
+from one uniform image (`images/env`), started in seconds, where Claude Code runs. Installs,
+builds and tests happen on the project's **work machine** (hatchery-compute), and git on that
+machine gets GitHub tokens only through the SSH session from the environment (forwarded
+credential socket, revoked when the session ends). Work machines join the tailnet with an
+ephemeral, single-use key tagged `tag:hc-<project>`. Design and status: [docs/hatchery-v2.mdx](docs/hatchery-v2.mdx).
+
+| Command | Action |
+|---|---|
+| `hatchery env create <project> --repos a/b,c/d [--claude-auth token\|login] [--description file]` | Project description + environment |
+| `hatchery env list` / `env describe <project>` | Environments / where `projekt.md` is, repo scope |
+| `hatchery env shell <project>` | Shell in the environment |
+| `hatchery env stop\|start\|rm <project>` | Lifecycle (`rm` keeps project and data) |
+| `hatchery repo connect <project> <org/repo>` | Widen the project's repo scope |
+| `hatchery compute acl` | Print Headscale policy rules for projects (never applied) |
+
+Build the image once with `images/env/build.sh`. Tests with local containers only:
+`tests/env/run-e2e.sh` (environment + sshd work machine + fake GitHub + headscale) and
+`tests/compute/run-headscale-live.sh`.
+
 ## Repo Requirements
 
 Any repo with a `devcontainer.json` works out of the box. Hatchery automatically injects sshd, Tailscale, and a custom hatchery feature at spawn time via `--additional-features`. The hatchery feature installs credential helpers at build time and runs SSH key injection + Tailscale join via its `postStartCommand`. Repos do not need any hatchery-specific configuration. The same `devcontainer.json` works in GitHub Codespaces or local VS Code without modification.

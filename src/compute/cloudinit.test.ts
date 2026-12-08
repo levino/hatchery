@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { rescueScript, workdirHelperScript, workerUserData } from "./cloudinit.ts";
+import { forwardFiles } from "./forward.ts";
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7s0p4xQ+3D5Lbq9zH0mJ7c2mNfWcN1Zr8bTj6aE1F hatchery-compute-hc-x";
 
@@ -88,6 +89,7 @@ describe("workerUserData", () => {
     assert.deepEqual(d.write_files, [
       { path: "/var/lib/hatchery/host-id", permissions: "0644", content: "levin-development\n" },
       { path: "/usr/local/bin/hatchery-workdir", permissions: "0755", content: workdirHelperScript() },
+      ...forwardFiles(),
     ]);
     const runcmd = d.runcmd as string[];
     assert.ok(Array.isArray(runcmd));
@@ -110,6 +112,35 @@ describe("workerUserData", () => {
   test("extra packages land in the install loop", () => {
     const d = parseUserData(workerUserData({ publicKey: KEY, hostId: "h", extraPackages: ["rsync", "git", "build-essential"] }));
     assert.ok((d.runcmd as string[]).some((c) => c.includes("for p in git rsync build-essential;")));
+  });
+
+  test("credential forwarding is set up and part of the ready check (forward.ts)", () => {
+    const d = parseUserData(workerUserData({ publicKey: KEY, hostId: "h" }));
+    const files = d.write_files as { path: string; content: string }[];
+    assert.ok(files.some((f) => f.path === "/etc/ssh/sshd_config.d/50-hatchery-forward.conf" && f.content.includes("StreamLocalBindUnlink yes")));
+    const runcmd = d.runcmd as string[];
+    assert.ok(runcmd.includes("git config --system credential.https://github.com.helper /usr/local/bin/git-credential-hatchery"));
+    assert.ok(runcmd.includes("git config --system credential.https://github.com.useHttpPath true"));
+    assert.match(runcmd.at(-1)!, /\[ -x \/usr\/local\/bin\/hatchery-token \] && \[ -d \/run\/hatchery \]/);
+    assert.ok(!runcmd.join("\n").includes("tailscale"), "no tailnet join without a key");
+  });
+
+  test("tailnet: key only in a 0600 file, join before the ready check, which requires it", () => {
+    const authKey = "hskey-auth-abc_DEF-123456789";
+    const y = workerUserData({ publicKey: KEY, hostId: "h", tailnet: { authKey, loginServer: "https://hs.example.org", hostname: "hc-demo-ab12" } });
+    const d = parseUserData(y);
+    const files = d.write_files as { path: string; permissions: string; content: string }[];
+    assert.deepEqual(files.find((f) => f.path === "/var/lib/hatchery/ts-authkey"), { path: "/var/lib/hatchery/ts-authkey", permissions: "0600", content: authKey });
+    const runcmd = d.runcmd as string[];
+    assert.ok(!runcmd.join("\n").includes(authKey), "the key never appears in a command line");
+    const up = runcmd.findIndex((c) => c.startsWith("tailscale up"));
+    assert.ok(up > 0 && up < runcmd.length - 1);
+    assert.match(runcmd[up], /--login-server='https:\/\/hs.example.org' --authkey="\$\(cat \/var\/lib\/hatchery\/ts-authkey\)" --hostname='hc-demo-ab12'/);
+    assert.match(runcmd[up], /rm -f \/var\/lib\/hatchery\/ts-authkey/);
+    assert.match(runcmd.at(-1)!, /tailscale-up\.rc/);
+    for (const c of runcmd) execFileSync("sh", ["-n", "-c", c]);
+    assert.throws(() => workerUserData({ publicKey: KEY, hostId: "h", tailnet: { authKey: "bad key\n", loginServer: "https://x", hostname: "hc-a" } }));
+    assert.throws(() => workerUserData({ publicKey: KEY, hostId: "h", tailnet: { authKey, loginServer: "https://x;rm", hostname: "hc-a" } }));
   });
 
   test("runcmd lines are valid sh", () => {

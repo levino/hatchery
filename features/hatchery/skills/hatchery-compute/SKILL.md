@@ -86,8 +86,28 @@ asking.
    the result to `/work/lead` and runs the full suite there once.
 3. **One** PR to GitHub, pushed from this drone with its normal credentials.
 
+## In a hatchery environment (v2): clone and push on the machine
+
+If `HATCHERY_KIND=env` (a project environment, `/workspaces/project/projekt.md` exists), there is
+no repo checkout here to push from. Instead every `ssh hc-…` from the environment forwards its
+credential socket, and git/gh **on the machine** get a short-lived token through it:
+
+```bash
+ssh hc-contro-ab12 hatchery-workdir lead
+ssh hc-contro-ab12 'cd /work/lead && git clone https://github.com/org/repo && cd repo && pnpm install && pnpm test'
+ssh hc-contro-ab12 'cd /work/lead/repo && git push origin my-branch'
+```
+
+- It works **only while that ssh connection is open**; the token is revoked when it ends. Without
+  a session git on the machine says "no SSH session with credential forwarding" — by design.
+- Only the project's repos are allowed (403 otherwise: ask the user for
+  `hatchery repo connect <project> <org/repo>`).
+- If `list` shows a `tailnetHost`, a dev server on the machine is reachable for the user at
+  `http://<tailnetHost>:<port>`.
+
 ## Never
 
 - Never copy GitHub tokens, Claude credentials, `~/.ssh` keys of this drone or other secrets onto
-  the work machine. It gets code by your `git push` and needs no remote of its own.
-- Never push to GitHub from the work machine, and never clone from GitHub on it.
+  the work machine. In a drone it gets code by your `git push` and needs no remote of its own.
+- From a drone: never push to GitHub from the work machine, and never clone from GitHub on it
+  (environments: see above, only through the forwarded session).

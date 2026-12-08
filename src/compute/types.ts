@@ -22,6 +22,8 @@
  *                 hour end / orphaned / never-ready machines; rescue retention
  */
 
+import type { TailnetConfig } from "./tailnet.ts";
+
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
@@ -116,6 +118,8 @@ export interface ComputeConfig {
   rescueRetentionDays: number;
   /** Cap for all rescue bundles of one drone, oldest deleted first. Default 2048. */
   rescueMaxMbPerDrone: number;
+  /** compute.tailnet (src/compute/tailnet.ts); null/absent = machines don't join the tailnet. */
+  tailnet?: TailnetConfig | null;
 }
 
 export interface Limits {
@@ -155,6 +159,10 @@ export interface MachineRecord {
   createdAt: string; // ISO
   expiresAt: string; // ISO
   readyAt?: string; // ISO, set once the readiness probe succeeded
+  /** Hostname in the tailnet (compute.tailnet), = name; absent if it did not join. */
+  tailnetHost?: string;
+  /** ACL tag the machine joined with, e.g. "tag:hc-contro". */
+  tailnetTag?: string;
   destroyedAt?: string; // ISO
   destroyReason?: string; // "agent" | "expired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "manual"
   /** Path (host side) of the private key, under <socketDir>/_compute/keys/. */

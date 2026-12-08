@@ -9,6 +9,7 @@ import { HetznerProvider } from "./hetzner.ts";
 import { Ledger } from "./ledger.ts";
 import { ComputeService } from "./service.ts";
 import type { ComputeConfig } from "./types.ts";
+import { machineTailnet } from "./tailnet.ts";
 
 export function buildComputeService(opts: {
   cfg: ComputeConfig;
@@ -26,5 +27,6 @@ export function buildComputeService(opts: {
     ssh,
     socketDir: opts.socketDir,
     log: opts.log,
+    tailnet: cfg.tailnet?.enabled ? machineTailnet(cfg.tailnet) : null,
   });
 }

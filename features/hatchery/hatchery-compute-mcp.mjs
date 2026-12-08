@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-const VERSION = "1.12.0";
+const VERSION = "1.13.0";
 const PROTOCOL_VERSION = "2025-06-18";
 const SOCKET = process.env.HATCHERY_COMPUTE_SOCKET || "/var/run/hatchery-sockets/compute.sock";
 const HEARTBEAT_MS = Number(process.env.HATCHERY_COMPUTE_HEARTBEAT_MS) || 60_000;
@@ -199,6 +199,15 @@ function knownMachines() {
   return [...readHcConfig().matchAll(/^# >>> (\S+)$/gm)].map((x) => x[1]);
 }
 
+/** Hatchery environments (v2) have no local checkout: git runs on the machine via the forwarded session. */
+function envGitHint(alias) {
+  return (
+    `In this environment clone and push ON the machine, inside an ssh session from here: ` +
+    `\`ssh ${alias} 'cd /work/<agent> && git clone https://github.com/<org>/<repo>'\`, later \`git push\` the same way. ` +
+    `Credentials exist only while that ssh connection is open (revoked afterwards); only the project's repos are allowed.`
+  );
+}
+
 /** Store the key, strip it from what the model sees, and tell it how to connect. */
 function presentMachine(m) {
   if (!m || typeof m !== "object") return m;
@@ -216,6 +225,8 @@ function presentMachine(m) {
     sshCommand: `ssh ${alias}`,
     dockerHost: `ssh://${alias}`,
     keyFile: path.join(hcDir(), m.name),
+    ...(process.env.HATCHERY_KIND === "env" ? { gitOnMachine: envGitHint(alias) } : {}),
+    ...(m.tailnetHost ? { previewUrl: `http://${m.tailnetHost}:<port>` } : {}),
     howToUse:
       `Shared work machine of this drone: work only in your own folder /work/<agent>. ` +
       `Once: \`ssh ${alias} hatchery-workdir <agent>\`. Push code: \`git push ${alias}:/work/<agent> HEAD:main\` ` +

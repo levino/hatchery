@@ -46,7 +46,13 @@ See [README.md](README.md) for full architecture docs.
 | `src/creds/token.ts` | GitHub App JWT creation, installation token API calls |
 | `src/creds/server.ts` | SocketManager: per-drone HTTP-over-Unix-socket servers |
 | `src/creds/scope.ts` | Which repos a token request may cover (`npm test`) |
-| `features/hatchery/install.sh` | Devcontainer feature: credential helpers, SSH keys, Tailscale, dev tools (zellij + Claude Code), fallback Claude `CLAUDE.md` |
+| `src/creds/sessions.ts` | Per-SSH-session tokens for work machines (creds-forward.sock), revoked at session end |
+| `src/env/` | hatchery v2 environments: `env.ts` (CLI, container), `project.ts` (projekt.md, names) |
+| `src/compute/forward.ts` | Machine side of credential forwarding (helper, gh wrapper, sshd config) via cloud-init |
+| `src/compute/tailnet.ts` | Headscale API client, tagged pre-auth keys, join commands, `compute acl` |
+| `images/env/` | Uniform environment image (`build.sh`); `tests/env/run-e2e.sh` tests it end to end |
+| `features/hatchery/install.sh` | Devcontainer feature: SSH keys, Tailscale, dev tools (zellij + Claude Code), fallback Claude `CLAUDE.md` |
+| `features/hatchery/install-common.sh` | Shared by the feature and `images/env`: credential helper, gh wrapper, Claude auth (connect-claude), compute MCP + skill |
 | `features/hatchery/devcontainer-feature.json` | Feature metadata, published to `ghcr.io/levino/hatchery/hatchery:1` |
 | `compose.yaml` | Docker Compose for persistent creds-service |
 | `Dockerfile` | creds-service container image |

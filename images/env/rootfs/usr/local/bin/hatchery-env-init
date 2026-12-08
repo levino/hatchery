@@ -1,0 +1,27 @@
+#!/bin/sh
+# PID 1 (under tini) of a hatchery environment: SSH host key, tailscaled, sshd.
+# Joining the tailnet and the per-user setup happen in hatchery-env-post-start,
+# which `hatchery env create|start` runs with the secrets it needs (they are
+# never part of the container config).
+set -u
+SOCK=/var/run/hatchery-sockets
+
+# Shared host key of all drones/envs (stable fingerprint for Levin's devices).
+if [ -f /var/run/hatchery-host-key ]; then
+  cp /var/run/hatchery-host-key /etc/ssh/ssh_host_ed25519_key
+  ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key > /etc/ssh/ssh_host_ed25519_key.pub
+  chmod 600 /etc/ssh/ssh_host_ed25519_key
+else
+  ssh-keygen -A >/dev/null
+fi
+
+# tailscaled keeps its state in the socket dir (host bind mount): the env keeps
+# its tailnet identity across restarts and rebuilds and rejoins on its own.
+mkdir -p "$SOCK/.tailscale" /var/run/tailscale
+chmod 700 "$SOCK/.tailscale"
+TUN=""
+[ -c /dev/net/tun ] || TUN="--tun=userspace-networking"
+tailscaled --statedir="$SOCK/.tailscale" --socket=/var/run/tailscale/tailscaled.sock $TUN \
+  >/var/log/tailscaled.log 2>&1 &
+
+exec /usr/sbin/sshd -D -e

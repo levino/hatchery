@@ -24,6 +24,18 @@
     "hourEndMinutes": 8,
     "upgradeAfterMinutes": 45,
     "rescueRetentionDays": 7,
-    "rescueMaxMbPerDrone": 2048
+    "rescueMaxMbPerDrone": 2048,
+    "tailnet": {
+      "enabled": true,
+      "headscaleUrl": "https://headscale.example.com",
+      "user": "hatchery",
+      "tagPrefix": "tag:hc-",
+      "envTagPrefix": "tag:hatchery-env-",
+      "keyExpiryMinutes": 60,
+      "admins": [
+        "you@"
+      ],
+      "domain": "example.local"
+    }
   }
 }

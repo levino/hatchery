@@ -12,6 +12,8 @@
  * are valid YAML double-quoted scalars, so no value can break the structure.
  */
 import { READY_MARKER, shellQuote } from "./ssh.ts";
+import { FORWARD_READY_CHECK, forwardCommands, forwardFiles } from "./forward.ts";
+import { TAILNET_READY_CHECK, TS_KEY_FILE, tailnetJoinCommands } from "./tailnet.ts";
 
 const ED25519_RE = /^ssh-ed25519 [A-Za-z0-9+/]+={0,3}( [\x21-\x7e][\x20-\x7e]*)?$/;
 const PACKAGE_RE = /^[a-z0-9][a-z0-9.+-]{0,99}$/;
@@ -68,7 +70,13 @@ export function workdirHelperScript(workDir: string = WORK_DIR): string {
  * it, so a prebuilt snapshot boots without touching apt. The ready marker is
  * written last, and only if setup succeeded; otherwise FAILED_MARKER says why.
  */
-export function workerUserData(opts: { publicKey: string; hostId: string; extraPackages?: string[] }): string {
+export function workerUserData(opts: {
+  publicKey: string;
+  hostId: string;
+  extraPackages?: string[];
+  /** Join the tailnet (src/compute/tailnet.ts); the machine is only ready once it has. */
+  tailnet?: { authKey: string; loginServer: string; hostname: string };
+}): string {
   const key = validatePublicKey(opts.publicKey);
   if (!HOST_ID_RE.test(opts.hostId)) throw new Error(`cloudinit: invalid hostId ${q(opts.hostId)}`);
   const extra = opts.extraPackages ?? [];
@@ -94,9 +102,16 @@ export function workerUserData(opts: { publicKey: string; hostId: string; extraP
     "git config --system safe.directory '*'",
     `mkdir -p ${WORK_DIR}`,
     "if command -v docker >/dev/null 2>&1; then systemctl enable --now docker || true; fi",
-    `if command -v git >/dev/null 2>&1 && [ -d ${WORK_DIR} ] && [ -x ${WORKDIR_HELPER} ]; then touch ${READY_MARKER}; ` +
-      `else echo "git missing, ${WORK_DIR} or ${WORKDIR_HELPER} not set up" > ${FAILED_MARKER}; fi`,
+    // Credential forwarding (forward.ts): helper, gh wrapper, sshd settings.
+    ...forwardCommands(),
+    ...(opts.tailnet ? tailnetJoinCommands(opts.tailnet) : []),
+    `if command -v git >/dev/null 2>&1 && [ -d ${WORK_DIR} ] && [ -x ${WORKDIR_HELPER} ] && ${FORWARD_READY_CHECK}` +
+      `${opts.tailnet ? ` && ${TAILNET_READY_CHECK}` : ""}; then touch ${READY_MARKER}; ` +
+      `else echo "git missing, ${WORK_DIR}/${WORKDIR_HELPER}/credential forwarding not set up${opts.tailnet ? " or tailnet join failed" : ""}" > ${FAILED_MARKER}; fi`,
   ];
+  if (opts.tailnet && !/^[A-Za-z0-9_-]{8,200}$/.test(opts.tailnet.authKey)) {
+    throw new Error("cloudinit: tailnet authKey has an unexpected format");
+  }
 
   const lines = [
     "#cloud-config",
@@ -122,6 +137,14 @@ export function workerUserData(opts: { publicKey: string; hostId: string; extraP
     `  - path: ${q(WORKDIR_HELPER)}`,
     `    permissions: ${q("0755")}`,
     `    content: ${q(workdirHelperScript())}`,
+    ...forwardFiles().flatMap((f) => [
+      `  - path: ${q(f.path)}`,
+      `    permissions: ${q(f.permissions)}`,
+      `    content: ${q(f.content)}`,
+    ]),
+    ...(opts.tailnet
+      ? [`  - path: ${q(TS_KEY_FILE)}`, `    permissions: ${q("0600")}`, `    content: ${q(opts.tailnet.authKey)}`]
+      : []),
     "runcmd:",
     ...runcmd.map((c) => `  - ${q(c)}`),
     "",

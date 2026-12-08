@@ -11,6 +11,7 @@ import { readFileSync, statfsSync } from "node:fs";
 import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
+import type { MachineTailnet } from "./tailnet.ts";
 import { workerUserData, WORK_DIR, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
 import { labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
@@ -43,6 +44,8 @@ export interface ComputeDeps {
   /** Wait before the one retry when the provider has no capacity (HTTP 412). Default 5000. */
   capacityRetryMs?: number;
   tz?: string;
+  /** Join machines to the tailnet (compute.tailnet + HATCHERY_HEADSCALE_API_KEY); absent = they don't. */
+  tailnet?: MachineTailnet | null;
 }
 
 export interface CreateRequest {
@@ -73,6 +76,8 @@ export interface Machine extends MachineStatus {
   expiresAt: string;
   ready: boolean;
   costEur: number;
+  /** Tailnet hostname (FQDN if compute.tailnet.domain is set): previews at http://<tailnetHost>:<port>. */
+  tailnetHost?: string;
 }
 
 export interface AdminRow {
@@ -91,6 +96,7 @@ export interface AdminRow {
   /** "live" | "destroyed" | "foreign" (at the provider, not in the ledger) | "missing" (in the ledger, not at the provider) */
   state: string;
   destroyReason?: string;
+  tailnetHost?: string;
 }
 
 const OFFER_CACHE_MS = 10 * 60_000;
@@ -120,7 +126,7 @@ function randomName(): string {
 }
 
 export function droneSlug(drone: string): string {
-  return drone.replace(/^hatchery-/, "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6) || "drone";
+  return drone.replace(/^hatchery-(env-)?/, "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 6) || "drone";
 }
 
 /** Timestamp usable in branch and file names. */
@@ -130,7 +136,7 @@ export function stamp(d: Date): string {
 
 /** Secrets that must never appear in a response or log line. */
 export function makeRedactor(cfg: ComputeConfig): (s: string, extra?: string[]) => string {
-  const secrets = [cfg.hetznerToken].filter((s) => s.length >= 4);
+  const secrets = [cfg.hetznerToken, cfg.tailnet?.apiKey ?? ""].filter((s) => s.length >= 4);
   return (s, extra = []) => {
     let out = s;
     for (const sec of [...secrets, ...extra.filter((x) => x && x.length >= 4)]) out = out.split(sec).join("***");
@@ -184,6 +190,12 @@ export async function destroyRecord(deps: ComputeDeps, rec: MachineRecord, reaso
     if (!(err instanceof RequestError && err.status === 404)) throw err;
   }
   await deps.ssh.removeKeyPair(deps.ledger.keysDir(), rec.name).catch(() => {});
+  if (rec.tailnetHost && deps.tailnet) {
+    // Ephemeral nodes vanish by themselves, but only after Headscale's inactivity timeout.
+    await deps.tailnet.removeMachine(rec.tailnetHost).catch((err) => {
+      (deps.log ?? console.log)(`[compute] ${rec.name}: tailnet node not removed (${err instanceof Error ? err.message : err}); it expires as an ephemeral node`);
+    });
+  }
   (deps.log ?? console.log)(`${msg.workerReabsorbed} [${rec.drone}] ${rec.name} (${reason})`);
   return round2(costSoFar(updated, now));
 }
@@ -330,8 +342,14 @@ export class ComputeService {
       expiresAt: rec.expiresAt,
       ready: !!rec.readyAt,
       costEur: round2(costSoFar(rec, this.now())),
+      ...(rec.tailnetHost ? { tailnetHost: this.tailnetName(rec.tailnetHost) } : {}),
       ...this.statusOf(rec),
     };
+  }
+
+  private tailnetName(host: string): string {
+    const d = this.deps.tailnet?.domain;
+    return d ? `${host}.${d}` : host;
   }
 
   list(drone: string): { machines: Machine[] } {
@@ -474,8 +492,23 @@ export class ComputeService {
 
     let rec: MachineRecord;
     try {
+      let tailnet: { authKey: string; loginServer: string; hostname: string } | undefined;
+      if (this.deps.tailnet) {
+        try {
+          const k = await this.deps.tailnet.mintMachineKey(drone, name);
+          tailnet = { authKey: k.authKey, loginServer: this.deps.tailnet.loginServer, hostname: k.hostname };
+          draft.tailnetHost = k.hostname;
+          draft.tailnetTag = k.tag;
+        } catch (err) {
+          throw new RequestError(
+            `headscale refused a pre-auth key for this machine: ${this.redact(errText(err))}. ` +
+              "Is the project's tag in the Headscale policy (tagOwners)? The host admin runs `hatchery compute acl`.",
+            502,
+          );
+        }
+      }
       const kp = await this.deps.ssh.generateKeyPair(keysDir, name);
-      const userData = workerUserData({ publicKey: kp.publicKey, hostId: this.cfg.hostId });
+      const userData = workerUserData({ publicKey: kp.publicKey, hostId: this.cfg.hostId, tailnet });
       const spec = {
         name,
         type: offer.type,
@@ -519,7 +552,8 @@ export class ComputeService {
     }
     this.log(`${msg.workerHatched} [${drone}] ${name} ${offer.type} ${hours}h agent=${agent}: ${rec.reason}`);
 
-    const deadline = createdAt.getTime() + this.cfg.bootTimeoutSec * 1000;
+    // Real time: the boot wait polls with real sleeps (deps.now may be a fake clock in tests).
+    const deadline = Date.now() + this.cfg.bootTimeoutSec * 1000;
     try {
       while (!rec.ip && Date.now() < deadline) {
         await sleep(Math.min(this.deps.ipPollMs ?? 3000, Math.max(1, deadline - Date.now())));
@@ -669,6 +703,7 @@ export class ComputeService {
         : { retiring: !!m.retiring, idleMinutes: machineStatus(m, this.cfg, now).idleMinutes, load5: m.samples?.at(-1)?.load5 ?? null }),
       state: m.destroyedAt ? "destroyed" : atProvider && !ids.has(m.id) ? "missing" : "live",
       ...(m.destroyReason ? { destroyReason: m.destroyReason } : {}),
+      ...(m.tailnetHost ? { tailnetHost: this.tailnetName(m.tailnetHost) } : {}),
     }));
     const known = new Set(this.deps.ledger.state().machines.map((m) => m.id));
     for (const pm of atProvider ?? []) {

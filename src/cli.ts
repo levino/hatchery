@@ -31,6 +31,9 @@ import {
 import { managementCall } from "./management-client.ts";
 import type { AdminRow, ComputeService } from "./compute/service.ts";
 import type { ReapReport } from "./compute/reaper.ts";
+import { registerEnvCommands } from "./env/env.ts";
+import { envName, listProjects, PROJECT_RE } from "./env/project.ts";
+import { aclSnippet, loadTailnetConfig } from "./compute/tailnet.ts";
 
 /** Resolve a CLI argument to the drone name, handling local paths, org/repo, and host/org/repo. */
 function resolveDroneName(repo: string): string {
@@ -38,6 +41,8 @@ function resolveDroneName(repo: string): string {
   if (existsSync(localPath)) {
     return `hatchery-${basename(localPath)}`;
   }
+  // A bare project name ("contro") is that project's environment (hatchery v2).
+  if (PROJECT_RE.test(repo)) return envName(repo);
   repo = normalizeRepoArg(repo) ?? repo;
   const parts = repo.split("/");
   if (parts.length === 3) {
@@ -308,6 +313,8 @@ program
     console.log(failed === 0 ? `\n  ${msg.gcComplete}` : `\n  Reclaimed with ${failed} failure(s).`);
   });
 
+registerEnvCommands(program, { loadConfig, createClient });
+
 // --- repo subcommands for multi-repo access ---
 
 /** Update a drone's repo scope via the creds-service management socket. */
@@ -444,7 +451,8 @@ computeCmd
           `age ${age(r.createdAt)} ${r.costEur.toFixed(2)} EUR ${expires}` +
           `${r.ready ? "" : " (not ready)"}${r.retiring ? " retiring" : ""}` +
           `${r.state === "live" && r.idleMinutes !== undefined ? ` idle ${r.idleMinutes}m` : ""}` +
-          `${typeof r.load5 === "number" ? ` load5 ${r.load5}` : ""}${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
+          `${typeof r.load5 === "number" ? ` load5 ${r.load5}` : ""}${r.tailnetHost && r.state === "live" ? ` tailnet ${r.tailnetHost}` : ""}` +
+          `${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
       );
     }
   });
@@ -492,6 +500,19 @@ computeCmd
   .action(async (name: string) => {
     const r = await computeCall<{ ok: true; costEur: number }>("DELETE", `/compute/machines/${encodeURIComponent(name)}`);
     console.log(`${msg.workerReabsorbed} ${name} (${r.costEur.toFixed(2)} EUR)`);
+  });
+
+computeCmd
+  .command("acl")
+  .argument("[projects...]", "projects (default: every project under ~/.hatchery/projects)")
+  .description("Print the Headscale policy snippet for work machines and environments (not applied)")
+  .action((projects: string[]) => {
+    const config = loadConfig();
+    const raw = (config.compute as { tailnet?: unknown } | undefined)?.tailnet;
+    const tn = loadTailnetConfig(raw ?? { headscaleUrl: "https://headscale.invalid" }, process.env)!;
+    const list = projects.length ? projects : listProjects();
+    if (list.length === 0) console.error("No projects yet (hatchery env create <project>); printing an empty snippet.");
+    process.stdout.write(aclSnippet(tn, list));
   });
 
 program.parseAsync().catch((err) => {

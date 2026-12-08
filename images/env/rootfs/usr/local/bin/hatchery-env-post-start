@@ -1,0 +1,55 @@
+#!/bin/sh
+# Run as root by `hatchery env create|start` (docker exec -e ...). Idempotent;
+# no step aborts the others. Env (all optional):
+#   HATCHERY_GITHUB_USER       authorized_keys for node from github.com/<user>.keys
+#   HATCHERY_TS_AUTH_KEY       pre-auth key, only used if the env is not in the tailnet yet
+#   HATCHERY_TS_LOGIN_SERVER   Headscale URL
+#   HATCHERY_TS_HOSTNAME       tailnet hostname
+SOCK=/var/run/hatchery-sockets
+U=node
+H=$(getent passwd "$U" | cut -d: -f6)
+CFG=/workspaces/worktrees/.claude
+
+# --- SSH keys ---
+if [ -n "${HATCHERY_GITHUB_USER:-}" ]; then
+  mkdir -p "$H/.ssh" && chmod 700 "$H/.ssh"
+  if KEYS=$(curl -fsSL "https://github.com/${HATCHERY_GITHUB_USER}.keys"); then
+    touch "$H/.ssh/authorized_keys"
+    printf '%s\n' "$KEYS" | while IFS= read -r k; do
+      [ -n "$k" ] && ! grep -qxF "$k" "$H/.ssh/authorized_keys" && printf '%s\n' "$k" >> "$H/.ssh/authorized_keys"
+    done
+    chmod 600 "$H/.ssh/authorized_keys"
+  else
+    echo "WARNING: could not fetch SSH keys of ${HATCHERY_GITHUB_USER}"
+  fi
+  chown -R "$U:$U" "$H/.ssh"
+fi
+
+# --- Tailscale ---
+if [ -n "${HATCHERY_TS_AUTH_KEY:-}" ]; then
+  for _i in $(seq 1 20); do tailscale status --json >/dev/null 2>&1 && break; sleep 0.5; done
+  STATE=$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty')
+  if [ "$STATE" != "Running" ]; then
+    tailscale up --login-server="$HATCHERY_TS_LOGIN_SERVER" --authkey="$HATCHERY_TS_AUTH_KEY" \
+      --hostname="$HATCHERY_TS_HOSTNAME" --accept-dns=false --timeout=60s \
+      || echo "WARNING: tailscale up failed; the environment is not reachable over the tailnet"
+  fi
+  # Like drones: let tailnet peers reach sshd on 2222 (kernel mode only).
+  for _i in $(seq 1 10); do
+    RULE=$(iptables -L ts-input -n --line-numbers 2>/dev/null | awk '/DROP.*100\.64\.0\.0\/10/{print $1; exit}')
+    [ -n "$RULE" ] && break
+    sleep 1
+  done
+  if [ -n "${RULE:-}" ] && ! iptables -C ts-input -p tcp --dport 2222 -s 100.64.0.0/10 -j ACCEPT 2>/dev/null; then
+    iptables -I ts-input "$RULE" -p tcp --dport 2222 -s 100.64.0.0/10 -j ACCEPT 2>/dev/null || true
+  fi
+fi
+
+# --- Claude Code: hatchery-compute MCP (user scope) + skill ---
+mkdir -p "$CFG/skills/hatchery-compute"
+cp /usr/local/share/hatchery/skills/hatchery-compute/SKILL.md "$CFG/skills/hatchery-compute/SKILL.md"
+chown -R "$U:$U" "$CFG"
+runuser -u "$U" -- env CLAUDE_CONFIG_DIR="$CFG" HOME="$H" sh -c \
+  'claude mcp get hatchery-compute >/dev/null 2>&1 || claude mcp add --scope user hatchery-compute -- /usr/local/bin/hatchery-compute-mcp >/dev/null' \
+  || echo "WARNING: could not register the hatchery-compute MCP server"
+exit 0
