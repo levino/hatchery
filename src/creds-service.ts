@@ -5,7 +5,7 @@ import { mkdirSync, unlinkSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import Docker from "dockerode";
 import { loadConfig } from "./config.ts";
-import { LABEL_MANAGED, LABEL_DRONE, LABEL_REPO, listDrones, readRepoInfo, writeRepoInfo, writeRepos, ensureForgejoBridge, type RepoInfo } from "./docker.ts";
+import { LABEL_MANAGED, LABEL_DRONE, LABEL_REPO, listDrones, readRepoInfo, type Drone, writeRepoInfo, writeRepos, ensureForgejoBridge, type RepoInfo } from "./docker.ts";
 import { TokenProvider } from "./creds/token.ts";
 import { SocketManager } from "./creds/server.ts";
 import { ProxyManager } from "./creds/proxy.ts";
@@ -16,6 +16,7 @@ import { ComputeSocketManager } from "./compute/socket.ts";
 import { reap, type ReapReport } from "./compute/reaper.ts";
 import { computeAdmin, handleComputeManagement } from "./compute/management.ts";
 import { RequestError } from "./compute/types.ts";
+import { JsonLineDecoder } from "./json-lines.ts";
 
 const config = loadConfig();
 
@@ -91,47 +92,51 @@ async function recover() {
   console.log(msg.recovering);
   const drones = await listDrones(docker);
   for (const d of drones) {
-    if (d.state === "running" && d.repo) {
-      cm?.createSocket(d.name);
-      const info = readRepoInfo(config.socketDir, d.name);
-      if (info && info.provider === "forgejo" && info.host) {
-        const forgejoHost = config.forgejo[info.host];
-        if (forgejoHost) {
-          pm.createProxy(d.name, info.repos, forgejoHost, info.fakeToken);
-          reviveBridge(d.name);
-        }
-        // Zusaetzlich GitHub: der Drone-Container bringt den Credential-Helper
-        // laengst mit, ihm fehlte nur der Socket.
-        if (info.github?.length) {
-          sm.createSocket(d.name, info.github);
-        }
-      } else {
-        const repos = info?.repos ?? parseRepos(d.repo);
-        sm.createSocket(d.name, repos);
-        writeRepos(config.socketDir, d.name, repos);
-      }
+    try {
+      recoverDrone(d);
+    } catch (err) {
+      console.error(`Recovery failed [${d.name}]:`, err instanceof Error ? err.message : err);
     }
   }
 }
 
+function recoverDrone(d: Drone) {
+  if (d.state === "running" && d.repo) {
+    cm?.createSocket(d.name);
+    const info = readRepoInfo(config.socketDir, d.name);
+    if (info && info.provider === "forgejo" && info.host) {
+      const forgejoHost = config.forgejo[info.host];
+      if (forgejoHost) {
+        pm.createProxy(d.name, info.repos, forgejoHost, info.fakeToken);
+        reviveBridge(d.name);
+      }
+      // Zusaetzlich GitHub: der Drone-Container bringt den Credential-Helper
+      // laengst mit, ihm fehlte nur der Socket.
+      if (info.github?.length) {
+        sm.createSocket(d.name, info.github);
+      }
+    } else {
+      const repos = info?.repos ?? parseRepos(d.repo);
+      sm.createSocket(d.name, repos);
+      writeRepos(config.socketDir, d.name, repos);
+    }
+  } else if (d.state !== "running") {
+    // Stopped while the event stream was down (all three are no-ops otherwise).
+    sm.removeSocket(d.name);
+    pm.removeProxy(d.name);
+    cm?.removeSocket(d.name);
+  }
+}
+
 // Watch Docker events
-async function watchEvents() {
-  const stream = await docker.getEvents({
-    filters: {
-      type: ["container"],
-      label: [`${LABEL_MANAGED}=true`],
-    },
-  });
-
-  console.log("Watching Docker events...");
-
-  stream.on("data", (chunk: Buffer) => {
-    const event = JSON.parse(chunk.toString());
-    const droneName = event.Actor?.Attributes?.[LABEL_DRONE];
-    if (!droneName) return;
-
+/** A container started or stopped. Never throws: one bad event must not take the service down. */
+function onDockerEvent(raw: unknown) {
+  const event = raw as { Action?: string; Actor?: { Attributes?: Record<string, string> } } | null;
+  const droneName = event?.Actor?.Attributes?.[LABEL_DRONE];
+  if (!droneName || typeof event?.Action !== "string") return;
+  try {
     if (event.Action === "start") {
-      const repo = event.Actor.Attributes[LABEL_REPO];
+      const repo = event.Actor!.Attributes![LABEL_REPO] ?? "";
       cm?.createSocket(droneName);
       const info = readRepoInfo(config.socketDir, droneName);
 
@@ -154,12 +159,61 @@ async function watchEvents() {
       pm.removeProxy(droneName);
       cm?.removeSocket(droneName);
     }
-  });
+  } catch (err) {
+    console.error(`Docker event ${event.Action} [${droneName}] not handled:`, err instanceof Error ? err.message : err);
+  }
+}
 
-  stream.on("error", (err: Error) => {
-    console.error("Docker event stream error:", err);
-    process.exit(1);
+/**
+ * Docker's /events is newline-delimited JSON, and one event can span several
+ * `data` chunks (exec_create carries every label of the container, incl. the
+ * multi-KB devcontainer.metadata). JsonLineDecoder buffers across chunks; a
+ * malformed event is logged and skipped. When the stream ends or fails, it is
+ * reopened (with backoff) and recover() catches up on what was missed.
+ */
+let eventRetryMs = 1000;
+async function watchEvents(): Promise<void> {
+  const stream = (await docker.getEvents({
+    filters: {
+      type: ["container"],
+      label: [`${LABEL_MANAGED}=true`],
+    },
+  })) as NodeJS.ReadableStream;
+
+  console.log("Watching Docker events...");
+
+  const decoder = new JsonLineDecoder({
+    onValue: (v) => {
+      eventRetryMs = 1000;
+      onDockerEvent(v);
+    },
+    onError: (err, line) => console.error(`Docker event skipped (${err.message}): ${line.slice(0, 120)}`),
   });
+  let closed = false;
+  const reopen = (why: string) => {
+    if (closed) return;
+    closed = true;
+    try {
+      decoder.end();
+    } catch {}
+    console.error(`Docker event stream ${why}; reconnecting in ${eventRetryMs / 1000}s`);
+    const delay = eventRetryMs;
+    eventRetryMs = Math.min(eventRetryMs * 2, 60_000);
+    setTimeout(() => {
+      watchEvents().then(
+        // Catch up on starts/stops missed while the stream was down.
+        () => recover().catch((err) => console.error("Recovery after reconnect failed:", err instanceof Error ? err.message : err)),
+        (err) => {
+          closed = false;
+          reopen(`could not be reopened (${err instanceof Error ? err.message : err})`);
+        },
+      );
+    }, delay);
+  };
+  stream.on("data", (chunk: Buffer) => decoder.push(chunk));
+  stream.on("error", (err: Error) => reopen(`failed: ${err.message}`));
+  stream.on("end", () => reopen("ended"));
+  stream.on("close", () => reopen("closed"));
 }
 
 function parseRepos(repo: string): string[] {
@@ -233,6 +287,7 @@ function startManagementSocket() {
     }
   });
 
+  server.on("error", (err) => console.error("Management socket failed:", err.message));
   server.listen(socketPath, () => {
     chmodSync(socketPath, 0o666);
     console.log(`Management socket ready at ${socketPath}`);
@@ -260,7 +315,19 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 
+// Startup failures (bad config, no Docker) still crash loudly: the guards
+// below are installed only once the service is up.
 await recover();
 mgmtServer = startManagementSocket();
 await watchEvents();
 scheduleReaper(30_000);
+compute?.resumeBooting();
+
+// From here on, one failing handler (an event, a request, a timer) must not
+// take every drone's credentials down with it: log and keep serving.
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught exception (service keeps running):", err);
+});
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled rejection (service keeps running):", reason);
+});

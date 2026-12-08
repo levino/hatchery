@@ -11,7 +11,9 @@
  * cfg.hourEndMinutes of the machine's current paid hour:
  *   hard  expired        expiresAt is past, or less than hourEndMinutes away
  *                        (so the next hour is never started)
- *   hard  boot-timeout   never ready within bootTimeoutSec (+60 s grace)
+ *   hard  boot-timeout   never ready within bootTimeoutSec (+60 s grace) — unless one
+ *                        last probe finds it ready: then it is adopted (markReady),
+ *                        e.g. after a service restart cut its boot probe short
  *   soft  orphaned       its drone no longer runs, or no run that used it is alive
  *   soft  idle-hour-end  idle for >= cfg.idleMinutes (needs a fresh sample)
  *   hard  foreign        at the provider, not live in the ledger, older than bootTimeoutSec
@@ -25,7 +27,7 @@ import { idleMinutes, isBusy, paidHour, parseSample, SAMPLE_KEEP, sampleFresh } 
 import { pruneRescue, rescueMachine } from "./rescue.ts";
 import { LABEL, RequestError } from "./types.ts";
 import type { MachineRecord } from "./types.ts";
-import { destroyRecord, ownMachines, makeRedactor, type ComputeDeps } from "./service.ts";
+import { destroyRecord, markReady, ownMachines, makeRedactor, type ComputeDeps } from "./service.ts";
 import { msg } from "../zerg.ts";
 
 export type ReapRule = "expired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "foreign" | "vanished";
@@ -54,6 +56,8 @@ export interface ReapReport {
 }
 
 const BOOT_GRACE_SEC = 60;
+/** Last readiness probe before a boot-timeout delete. */
+const ADOPT_PROBE_SEC = 15;
 /** A record younger than this may legitimately not be listed yet. */
 const VANISH_GRACE_MS = 120_000;
 const RESCUE_CONNECT_SEC = 5;
@@ -171,6 +175,20 @@ export async function reap(deps: ComputeDeps, opts: { dryRun?: boolean } = {}): 
     }
     const verdict = judge(deps, rec, now, running);
     if (!verdict) continue;
+    if (verdict.rule === "boot-timeout" && rec.ip && !dryRun) {
+      // Its probe may simply have been cut short (service restart): if the
+      // machine is ready after all, adopt it instead of deleting it.
+      const ready = await deps.ssh
+        .waitReady({ host: rec.ip, keyPath: rec.keyPath, timeoutSec: ADOPT_PROBE_SEC, intervalSec: 5 })
+        .catch(() => false);
+      if (ready) {
+        try {
+          markReady({ ...deps, log }, rec);
+          log(`[compute] reaper: ${rec.name} [${rec.drone}] was ready after all; adopted instead of deleted`);
+          continue;
+        } catch {}
+      }
+    }
     const a: ReapAction = { name: rec.name, id: rec.id, drone: rec.drone, ...verdict, rescued: [], done: false };
     actions.push(a);
     if (dryRun) continue;

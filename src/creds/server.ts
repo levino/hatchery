@@ -93,6 +93,7 @@ export class SocketManager {
         if (!res.headersSent) sendText(res, 500, String(err));
       });
     });
+    server.on("error", (err) => console.error(`Socket ${file} failed [${droneName}]:`, err.message));
     server.listen(socketPath, () => {
       chmodSync(socketPath, 0o666);
     });

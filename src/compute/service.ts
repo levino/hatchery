@@ -12,13 +12,14 @@ import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
 import type { MachineTailnet } from "./tailnet.ts";
-import { workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
-import { labelValue } from "./hetzner.ts";
+import { backgroundScript, BG_LOG_DIR, BG_LOG_DIR_ROOT, workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
+import { NODE_ENV_SNIPPET } from "./toolchain.ts";
+import { classifyCreateError, labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
 import { machineStatus, type MachineStatus } from "./load.ts";
 import { budgetLeft, checkCreate, clampHours, costSoFar, filterOffers, spentToday } from "./policy.ts";
 import { LABEL, LimitError, RequestError } from "./types.ts";
-import type { ComputeConfig, ComputeProvider, MachineRecord, Offer, ProviderMachine } from "./types.ts";
+import type { ComputeConfig, ComputeProvider, CreateSpec, MachineRecord, Offer, ProviderMachine } from "./types.ts";
 import { msg } from "../zerg.ts";
 
 export type Ssh = Pick<
@@ -41,8 +42,8 @@ export interface ComputeDeps {
   ipPollMs?: number;
   /** Interval for the readiness probe. Default 5. */
   readyIntervalSec?: number;
-  /** Wait before the one retry when the provider has no capacity (HTTP 412). Default 5000. */
-  capacityRetryMs?: number;
+  /** A boot probe resumed after a restart gets at least this long, even past bootTimeoutSec. Default 60. */
+  resumeMinSec?: number;
   tz?: string;
   /** Join machines to the tailnet (compute.tailnet + HATCHERY_HEADSCALE_API_KEY); absent = they don't. */
   tailnet?: MachineTailnet | null;
@@ -94,9 +95,33 @@ export interface Machine extends MachineStatus {
   tailnetHost?: string;
   /** This is the drone's current work machine (the one create hands out). */
   active: boolean;
+  /** "booting" (created, readiness probe still running: create waits for it), "ready" or "retiring". */
+  state: MachineState;
+  /** state "booting": seconds since it was created. */
+  bootingSec?: number;
+  /** Provider location it runs in. */
+  location: string;
+  /** Set when capacity fallback placed it elsewhere / as another type than asked. */
+  placementNote?: string;
   /** Why it was created (see MachineRecord.createdBecause). */
   createdBecause?: string;
   /** Retiring machines: where to move (handover). */
+  notice?: string;
+  replacedBy?: string;
+}
+
+export type MachineState = "booting" | "ready" | "retiring";
+
+export interface ExecResponse {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  /** background: true — started detached; pid (own process group) and log file on the machine. */
+  background?: boolean;
+  pid?: number;
+  log?: string;
+  hint?: string;
+  /** On a retiring machine: where to move. */
   notice?: string;
   replacedBy?: string;
 }
@@ -111,6 +136,7 @@ export interface AdminRow {
   expiresAt: string;
   costEur: number;
   ready: boolean;
+  location?: string;
   retiring?: boolean;
   idleMinutes?: number;
   load5?: number | null;
@@ -167,10 +193,12 @@ export function makeRedactor(cfg: ComputeConfig): (s: string, extra?: string[]) 
   };
 }
 
-/** Provider said "no capacity for this type here right now" (Hetzner: HTTP 412 resource_unavailable). */
-function isNoCapacity(err: unknown): boolean {
-  const e = err as { status?: unknown; code?: unknown } | null;
-  return !!e && typeof e === "object" && (e.status === 412 || e.code === "resource_unavailable");
+/** A learned core limit is used to flag offers for this long. */
+const PROVIDER_LIMIT_TTL_MS = 7 * 24 * 3_600_000;
+
+function errCode(err: unknown): string {
+  const c = (err as { code?: unknown } | null)?.code;
+  return typeof c === "string" ? c : "";
 }
 
 function errText(err: unknown): string {
@@ -223,6 +251,46 @@ export async function destroyRecord(deps: ComputeDeps, rec: MachineRecord, reaso
   return round2(costSoFar(updated, now));
 }
 
+/** "booting" until the readiness probe succeeded; then "ready", or "retiring" once replaced. */
+export function machineState(rec: MachineRecord): MachineState {
+  if (rec.retiring) return "retiring";
+  return rec.readyAt ? "ready" : "booting";
+}
+
+/**
+ * The readiness probe succeeded: record it, and keep the one-work-machine rule.
+ * Normally every other machine of the drone retires. But if a NEWER machine is
+ * already the drone's ready work machine (this one's probe was interrupted,
+ * e.g. by a service restart, and someone created another meanwhile), this one
+ * retires instead. Used by the service's boot wait and the reaper's adoption.
+ */
+export function markReady(deps: ComputeDeps, rec: MachineRecord): MachineRecord {
+  const now = (deps.now ?? (() => new Date()))();
+  const log = deps.log ?? ((l: string) => console.log(l));
+  const cur = deps.ledger.machine(rec.id);
+  if (!cur || cur.destroyedAt || cur.id !== rec.id) throw new RequestError(`machine ${rec.name} was deleted while it booted`, 410);
+  if (cur.readyAt) return cur;
+  const readyAt = now.toISOString();
+  const newer = deps.ledger
+    .liveForDrone(cur.drone)
+    .some((m) => m.id !== cur.id && m.readyAt && !m.retiring && Date.parse(m.createdAt) > Date.parse(cur.createdAt));
+  const r = deps.ledger.updateMachine(cur.id, {
+    readyAt,
+    lastBusyAt: readyAt,
+    ...(newer && !cur.retiring ? { retiring: true, retiredAt: readyAt } : {}),
+  });
+  log(`${msg.workerReady} [${r.drone}] ${r.name} ${r.ip}${newer ? " (a newer machine is the work machine already: retiring)" : ""}`);
+  if (r.retiring) return r;
+  // One work machine per drone: every other one retires (no longer handed
+  // out; the reaper deletes it once idle at the end of its paid hour).
+  for (const other of deps.ledger.liveForDrone(r.drone)) {
+    if (other.id === r.id || other.retiring) continue;
+    deps.ledger.updateMachine(other.id, { retiring: true, retiredAt: readyAt });
+    log(`${msg.workerRetiring} [${r.drone}] ${other.name} (replaced by ${r.name})`);
+  }
+  return r;
+}
+
 // ---------------------------------------------------------------------------
 
 export class ComputeService {
@@ -236,6 +304,12 @@ export class ComputeService {
   private readonly pending = new Map<string, MachineRecord>();
   /** Per drone: the create that will become its work machine, so parallel creates share it. */
   private readonly inflight = new Map<string, Promise<MachineRecord>>();
+  /**
+   * Per machine id: its readiness probe. Runs in the background, independent
+   * of the HTTP request that created the machine — if that request dies, the
+   * probe still finishes and marks the machine ready (or deletes it).
+   */
+  private readonly booting = new Map<string, Promise<MachineRecord>>();
   private offerCache: { at: number; offers: Offer[] } | null = null;
 
   constructor(deps: ComputeDeps) {
@@ -288,6 +362,7 @@ export class ComputeService {
         name: r.name,
         type: r.type,
         ready: !!r.readyAt,
+        state: machineState(r),
         ...this.statusOf(r),
         ...this.roleOf(r),
       })),
@@ -320,8 +395,47 @@ export class ComputeService {
     return offers;
   }
 
+  /**
+   * Offers within the limits. If the provider refused a create for a project
+   * resource limit within the last 7 days (ProviderLimit; Hetzner has no API for
+   * the project limits), offers larger than the remaining core headroom carry
+   * `overCoreLimit: true`, and `providerLimit` says what is known.
+   */
   async offers() {
-    return { offers: filterOffers(await this.allOffers(), this.cfg.limits), limits: this.cfg.limits };
+    const offers = filterOffers(await this.allOffers(), this.cfg.limits);
+    const pl = this.deps.ledger.providerLimit();
+    if (!pl || this.now().getTime() - Date.parse(pl.at) > PROVIDER_LIMIT_TTL_MS) return { offers, limits: this.cfg.limits };
+    let inUse = pl.coresInUse;
+    try {
+      inUse = await this.projectCores(pl.cpuType);
+    } catch {}
+    const headroom = Math.max(0, pl.maxCores - inUse);
+    return {
+      offers: offers.map((o) => ((!pl.cpuType || o.cpuType === pl.cpuType) && o.cores > headroom ? { ...o, overCoreLimit: true } : o)),
+      limits: this.cfg.limits,
+      providerLimit: {
+        ...pl,
+        coresInUseNow: inUse,
+        headroomCores: headroom,
+        note:
+          `On ${pl.at} Hetzner refused a ${pl.type} (${pl.requestedCores} ${pl.cpuType} cores) with ${pl.code} while ` +
+          `${pl.coresInUse} cores were in use, so the project limit is at most ${pl.maxCores}. Offers marked overCoreLimit ` +
+          `will probably be refused too; ask Levin to raise the limit in the Hetzner console.`,
+      },
+    };
+  }
+
+  /** Cores of all servers in the provider project (not only ours), optionally only of one vCPU kind. */
+  private async projectCores(cpuType?: string): Promise<number> {
+    const all = await this.deps.provider.list({});
+    const byType = new Map((this.offerCache?.offers ?? []).map((o) => [o.type, o]));
+    let n = 0;
+    for (const m of all) {
+      const kind = m.cpuType ?? byType.get(m.type)?.cpuType;
+      if (cpuType && kind && kind !== cpuType) continue;
+      n += m.cores ?? byType.get(m.type)?.cores ?? 0;
+    }
+    return n;
   }
 
   // --- machines -------------------------------------------------------------
@@ -365,6 +479,12 @@ export class ComputeService {
       createdAt: rec.createdAt,
       expiresAt: rec.expiresAt,
       ready: !!rec.readyAt,
+      state: machineState(rec),
+      ...(!rec.readyAt && !rec.retiring
+        ? { bootingSec: Math.max(0, Math.round((this.now().getTime() - Date.parse(rec.createdAt)) / 1000)) }
+        : {}),
+      location: rec.location ?? this.cfg.location,
+      ...(rec.placementNote ? { placementNote: rec.placementNote } : {}),
       costEur: round2(costSoFar(rec, this.now())),
       ...(rec.tailnetHost ? { tailnetHost: this.tailnetName(rec.tailnetHost) } : {}),
       ...this.statusOf(rec),
@@ -454,15 +574,23 @@ export class ComputeService {
       return { machine: this.view(r.rec), reused: r.reused, ...(r.note ? { note: r.note } : {}) };
     }
     let existing = this.workMachine(drone);
+    let waited = false;
     if (!existing) {
-      const pending = this.inflight.get(drone);
-      if (pending) existing = await pending.catch(() => undefined);
+      // A machine being created or still booting (even one whose create request
+      // died) becomes the work machine: wait for it instead of creating another.
+      const pending = this.pendingFor(drone);
+      if (pending) {
+        waited = true;
+        await pending.catch(() => undefined);
+        existing = this.workMachine(drone);
+      }
     }
     if (existing) {
       this.use(existing.id, run, agent);
       const fresh = this.deps.ledger.machine(existing.id) ?? existing;
       const wanted = req.type === undefined ? undefined : String(req.type);
       const note =
+        (waited ? `It was still booting; waited until it was ready. ` : "") +
         `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
         (wanted && wanted !== fresh.type
           ? `You asked for ${wanted}, it is ${fresh.type}: call resize only if the work is CPU/RAM-bound and upgradeSuggested.`
@@ -473,7 +601,46 @@ export class ComputeService {
     const p = this.createRecord(drone, run, req, first ? "first work machine of the drone" : "no active work machine");
     this.track(drone, p);
     const rec = await p;
-    return { machine: this.view(rec), reused: false };
+    return { machine: this.view(rec), reused: false, ...(rec.placementNote ? { note: rec.placementNote } : {}) };
+  }
+
+  /**
+   * What a create of this drone should wait for instead of creating: a create
+   * in flight, else the newest booting machine (not ready, not retiring). A
+   * booting machine without a probe (the service restarted mid-boot) gets one.
+   */
+  private pendingFor(drone: string): Promise<MachineRecord> | undefined {
+    const p = this.inflight.get(drone);
+    if (p) return p;
+    const rec = this.deps.ledger
+      .liveForDrone(drone)
+      .filter((m) => !m.readyAt && !m.retiring)
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+    if (!rec) return undefined;
+    return this.booting.get(rec.id) ?? this.resume(rec);
+  }
+
+  /**
+   * Restarts the readiness probe of every live machine that never became ready
+   * (called once at service start: a restart, e.g. a crash, cut the probe of a
+   * create short). Each probe gets the rest of its boot time, at least
+   * resumeMinSec; one that still fails is left to the reaper (boot-timeout).
+   */
+  resumeBooting(): number {
+    let n = 0;
+    for (const rec of this.deps.ledger.live()) {
+      if (rec.readyAt || rec.retiring || this.booting.has(rec.id)) continue;
+      this.log(`[compute] ${rec.name} [${rec.drone}] was still booting: probing it again`);
+      this.resume(rec).catch(() => {});
+      n++;
+    }
+    return n;
+  }
+
+  private resume(rec: MachineRecord): Promise<MachineRecord> {
+    const remainingMs = Date.parse(rec.createdAt) + this.cfg.bootTimeoutSec * 1000 - this.now().getTime();
+    const deadline = Date.now() + Math.max(remainingMs, (this.deps.resumeMinSec ?? 60) * 1000);
+    return this.boot(rec, deadline, { deleteOnFail: false });
   }
 
   /** Registers the create that will become the drone's work machine, so others wait for it. */
@@ -512,8 +679,8 @@ export class ComputeService {
     const agent = typeof req.agent === "string" ? req.agent : undefined;
     type Decision = { wait: Promise<MachineRecord>; why: string } | { reuse: MachineRecord; why: string } | { created: Promise<MachineRecord> };
     const d = await this.mutex.run((): Decision => {
-      const pending = this.inflight.get(drone);
-      if (pending) return { wait: pending, why: "another agent of this drone is already creating its new work machine" };
+      const pending = this.pendingFor(drone);
+      if (pending) return { wait: pending, why: "another agent of this drone is already creating its new work machine (it is booting)" };
       const cur = this.workMachine(drone);
       let because: string;
       if (cur) {
@@ -608,6 +775,7 @@ export class ComputeService {
       cores: offer.cores,
       ramGb: offer.ramGb,
       eurPerHour: offer.eurPerHour,
+      location: this.cfg.location,
       reason: req.reason.trim(),
       ip: "",
       createdAt: createdAt.toISOString(),
@@ -617,22 +785,7 @@ export class ComputeService {
     };
 
     // Check + reserve atomically: parallel creates see each other's reservation.
-    await this.mutex.run(() => {
-      const ledgerAll = this.deps.ledger.state().machines;
-      const reserved = [...this.pending.values()];
-      const live = [...ledgerAll.filter((m) => !m.destroyedAt), ...reserved];
-      checkCreate({
-        limits: this.cfg.limits,
-        offer,
-        hours,
-        drone,
-        live,
-        all: [...ledgerAll, ...reserved],
-        now: createdAt,
-        tz: this.deps.tz,
-      });
-      this.pending.set(name, draft);
-    });
+    await this.mutex.run(() => this.reserve(draft, offer, hours, createdAt));
 
     let rec: MachineRecord;
     try {
@@ -653,7 +806,7 @@ export class ComputeService {
       }
       const kp = await this.deps.ssh.generateKeyPair(keysDir, name);
       const userData = workerUserData({ publicKey: kp.publicKey, hostId: this.cfg.hostId, tailnet });
-      const spec = {
+      const spec: CreateSpec = {
         name,
         type: offer.type,
         image: this.cfg.image,
@@ -669,24 +822,10 @@ export class ComputeService {
       };
       let created: { id: string; ip: string };
       try {
-        try {
-          created = await this.deps.provider.create(spec);
-        } catch (err) {
-          // Hetzner answers 412 resource_unavailable when a location has no
-          // capacity for a type right now; it is often gone a few seconds later.
-          if (!isNoCapacity(err)) throw err;
-          await sleep(this.deps.capacityRetryMs ?? 5000);
-          created = await this.deps.provider.create(spec);
-        }
+        created = await this.place(spec, draft, offer, offers, req.type !== undefined, hours, createdAt);
       } catch (err) {
         await this.deps.ssh.removeKeyPair(keysDir, name).catch(() => {});
-        if (isNoCapacity(err)) {
-          throw new RequestError(
-            `${this.deps.provider.name === "hetzner" ? "Hetzner" : this.deps.provider.name} has no capacity for ${offer.type} in ${this.cfg.location} right now — pick another type from offers`,
-            503,
-          );
-        }
-        throw new RequestError(`provider refused to create the machine: ${this.redact(errText(err))}`, 502);
+        throw err;
       }
       rec = { ...draft, id: created.id, ip: created.ip };
       // Record first, then drop the reservation — no await in between.
@@ -694,10 +833,166 @@ export class ComputeService {
     } finally {
       this.pending.delete(name);
     }
-    this.log(`${msg.workerHatched} [${drone}] ${name} ${offer.type} ${hours}h agent=${agent}: ${rec.reason} (because: ${createdBecause})`);
+    this.log(
+      `${msg.workerHatched} [${drone}] ${name} ${rec.type} ${rec.location} ${hours}h agent=${agent}: ${rec.reason} (because: ${createdBecause})` +
+        (rec.placementNote ? ` [${rec.placementNote}]` : ""),
+    );
 
     // Real time: the boot wait polls with real sleeps (deps.now may be a fake clock in tests).
-    const deadline = Date.now() + this.cfg.bootTimeoutSec * 1000;
+    rec = await this.boot(rec, Date.now() + this.cfg.bootTimeoutSec * 1000, { deleteOnFail: true });
+    this.use(rec.id, run, req.agent);
+    return this.deps.ledger.machine(rec.id) ?? rec;
+  }
+
+  /** Limit + budget check for `offer`; on success `draft` is reserved (counts for parallel creates). Inside the mutex. */
+  private reserve(draft: MachineRecord, offer: Offer, hours: number, now: Date): void {
+    const ledgerAll = this.deps.ledger.state().machines;
+    const reserved = [...this.pending.values()].filter((m) => m.name !== draft.name);
+    const live = [...ledgerAll.filter((m) => !m.destroyedAt), ...reserved];
+    checkCreate({
+      limits: this.cfg.limits,
+      offer,
+      hours,
+      drone: draft.drone,
+      live,
+      all: [...ledgerAll, ...reserved],
+      now,
+      tz: this.deps.tz,
+    });
+    Object.assign(draft, { type: offer.type, cores: offer.cores, ramGb: offer.ramGb, eurPerHour: offer.eurPerHour });
+    this.pending.set(draft.name, draft);
+  }
+
+  /**
+   * Creates the server at the provider, with the capacity fallback:
+   *
+   *  1. the type in cfg.location, then in each of cfg.fallbackLocations (same
+   *     network zone) where the type is offered — on "no capacity" (Hetzner
+   *     resource_unavailable / placement_error / 412 / bare 503) or "type not
+   *     available in this location";
+   *  2. only if the caller did NOT name a type: each of cfg.fallbackTypes the
+   *     same way (smaller, so the machine is created with a warning in
+   *     placementNote rather than not at all).
+   *
+   * A project limit (resource_limit_exceeded, server_limit_exceeded, ...) stops
+   * at once with 403: another location or type of the same size changes nothing.
+   * Any other provider error is a 502. Sets draft.location/type/placementNote.
+   */
+  private async place(
+    spec: CreateSpec,
+    draft: MachineRecord,
+    first: Offer,
+    offers: Offer[],
+    pinned: boolean,
+    hours: number,
+    now: Date,
+  ): Promise<{ id: string; ip: string }> {
+    const allowed = filterOffers(offers, this.cfg.limits);
+    const types: Offer[] = [first];
+    if (!pinned) {
+      for (const t of this.cfg.fallbackTypes) {
+        const o = allowed.find((x) => x.type === t);
+        if (o && !types.some((x) => x.type === o.type)) types.push(o);
+      }
+    }
+    const locations = [this.cfg.location, ...this.cfg.fallbackLocations.filter((l) => l !== this.cfg.location)];
+    const tried: string[] = [];
+    const provider = this.deps.provider.name === "hetzner" ? "Hetzner" : this.deps.provider.name;
+    for (const [i, offer] of types.entries()) {
+      if (i > 0) {
+        try {
+          await this.mutex.run(() => this.reserve(draft, offer, hours, now));
+        } catch (err) {
+          if (err instanceof LimitError) {
+            tried.push(`${offer.type} (${err.message})`);
+            continue;
+          }
+          throw err;
+        }
+      }
+      for (const loc of locations) {
+        if (offer.locations && !offer.locations.includes(loc)) continue;
+        try {
+          const created = await this.deps.provider.create({ ...spec, type: offer.type, location: loc });
+          const elsewhere = loc !== this.cfg.location;
+          const smaller = offer.type !== first.type;
+          draft.location = loc;
+          if (elsewhere || smaller) {
+            draft.placementNote =
+              `${tried.join("; ")}. ` +
+              (smaller
+                ? `WARNING: created a ${offer.type} (${offer.cores} vCPU / ${offer.ramGb} GB) instead of ${first.type} (${first.cores} vCPU / ${first.ramGb} GB) — ` +
+                  `expect slower builds; resize to ${first.type} later if it is needed and available.`
+                : `Created in ${loc} instead (same network zone).`);
+          }
+          return created;
+        } catch (err) {
+          const kind = classifyCreateError(err);
+          const code = errCode(err);
+          if (kind === "limit") throw await this.limitRefusal(err, offer);
+          if (kind === "capacity" || kind === "location") {
+            tried.push(`${offer.type} in ${loc}: ${kind === "capacity" ? "no capacity" : "not available there"}${code ? ` (${code})` : ""}`);
+            this.log(`[compute] ${provider}: ${tried.at(-1)}`);
+            continue;
+          }
+          throw new RequestError(`provider refused to create the machine: ${this.redact(errText(err))}`, 502);
+        }
+      }
+    }
+    throw new RequestError(
+      `${provider} has no capacity for ${first.type} right now (tried: ${tried.join("; ") || "no location offers it"}). ` +
+        (pinned
+          ? "Pick another type from offers, or omit type to allow the fallback types."
+          : "Try again in a few minutes or pick another type from offers."),
+      503,
+    );
+  }
+
+  /** The provider refused for a project limit: remember what we know about it (offers flags), answer 403. */
+  private async limitRefusal(err: unknown, offer: Offer): Promise<LimitError> {
+    const code = errCode(err) || "resource_limit_exceeded";
+    const detail = this.redact(errText(err));
+    const cores = /core|cpu/i.test(detail) || code === "resource_limit_exceeded";
+    let inUse: number | null = null;
+    try {
+      inUse = await this.projectCores(offer.cpuType);
+    } catch {}
+    if (cores && inUse !== null) {
+      this.deps.ledger.setProviderLimit({
+        at: this.now().toISOString(),
+        code,
+        message: detail.slice(0, 300),
+        type: offer.type,
+        requestedCores: offer.cores,
+        cpuType: offer.cpuType,
+        coresInUse: inUse,
+        maxCores: inUse + offer.cores - 1,
+      });
+    }
+    const what = cores ? "core" : code === "server_limit_exceeded" ? "server" : "resource";
+    return new LimitError(
+      `Hetzner project ${what} limit reached (${code}): ${detail}. The project has other servers or a low limit; ` +
+        `ask Levin to raise it in the Hetzner console (project → Limits). ` +
+        (inUse !== null ? `In use now: ${inUse} ${offer.cpuType} cores; this ${offer.type} needs ${offer.cores}. ` : "") +
+        "A smaller type from offers may still fit (offers marks the ones that will not: overCoreLimit).",
+    );
+  }
+
+  /** Background readiness probe of one machine, shared by everyone waiting for it (see `booting`). */
+  private boot(rec: MachineRecord, deadline: number, opts: { deleteOnFail: boolean }): Promise<MachineRecord> {
+    const cur = this.booting.get(rec.id);
+    if (cur) return cur;
+    const p = this.waitBoot(rec, deadline, opts.deleteOnFail);
+    this.booting.set(rec.id, p);
+    p.catch(() => {}).finally(() => {
+      if (this.booting.get(rec.id) === p) this.booting.delete(rec.id);
+    });
+    return p;
+  }
+
+  private async waitBoot(rec: MachineRecord, deadline: number, deleteOnFail: boolean): Promise<MachineRecord> {
+    const { name, drone } = rec;
+    const deleted = deleteOnFail ? "; it was deleted" : "";
     try {
       while (!rec.ip && Date.now() < deadline) {
         await sleep(Math.min(this.deps.ipPollMs ?? 3000, Math.max(1, deadline - Date.now())));
@@ -712,29 +1007,16 @@ export class ComputeService {
           timeoutSec: Math.max(1, Math.ceil((deadline - Date.now()) / 1000)),
           intervalSec: this.deps.readyIntervalSec,
         }));
-      if (!ready) throw new RequestError(`machine ${name} did not become ready within ${this.cfg.bootTimeoutSec}s; it was deleted`, 504);
+      if (!ready) throw new RequestError(`machine ${name} did not become ready within ${this.cfg.bootTimeoutSec}s${deleted}`, 504);
     } catch (err) {
-      await this.cleanupFailed(rec, "boot-timeout");
+      if (deleteOnFail) await this.cleanupFailed(rec, "boot-timeout");
       if (err instanceof RequestError) {
         this.log(`${msg.workerBootFailed} [${drone}] ${name}`);
         throw err;
       }
-      throw new RequestError(`machine ${name} failed to boot: ${this.redact(errText(err))}; it was deleted`, 502);
+      throw new RequestError(`machine ${name} failed to boot: ${this.redact(errText(err))}${deleted}`, 502);
     }
-    const readyAt = this.now().toISOString();
-    rec = this.deps.ledger.updateMachine(rec.id, { readyAt, lastBusyAt: readyAt });
-    this.use(rec.id, run, req.agent);
-    rec = this.deps.ledger.machine(rec.id) ?? rec;
-    this.log(`${msg.workerReady} [${drone}] ${name} ${rec.ip}`);
-
-    // One work machine per drone: every other one retires (no longer handed
-    // out; the reaper deletes it once idle at the end of its paid hour).
-    for (const other of this.deps.ledger.liveForDrone(drone)) {
-      if (other.id === rec.id || other.retiring) continue;
-      this.deps.ledger.updateMachine(other.id, { retiring: true, retiredAt: readyAt });
-      this.log(`${msg.workerRetiring} [${drone}] ${other.name} (replaced by ${name})`);
-    }
-    return rec;
+    return markReady({ ...this.deps, log: this.log }, rec);
   }
 
   private async cleanupFailed(rec: MachineRecord, reason: string): Promise<void> {
@@ -758,9 +1040,25 @@ export class ComputeService {
 
   /**
    * Runs `command` as root. With `workdir` it runs in /work/<workdir>, which is
-   * created first (hatchery-workdir: a git repo that accepts pushes) if missing.
+   * created first (hatchery-workdir: a git repo that accepts pushes) if missing,
+   * with the folder's .hatchery-env sourced and its Node version (hatchery-node)
+   * on PATH.
+   *
+   * `background: true` starts the command detached (setsid nohup, stdin
+   * /dev/null, output to a log file) and returns at once with its pid and log
+   * path: for dev servers, watchers, long builds. The log is
+   * /work/<workdir>/.hatchery-logs/<log_name>.log (without workdir:
+   * /var/log/hatchery/<log_name>.log); log_name defaults to a timestamp.
    */
-  async exec(drone: string, name: string, command: unknown, timeout?: unknown, workdir?: unknown, run: string | null = null) {
+  async exec(
+    drone: string,
+    name: string,
+    command: unknown,
+    timeout?: unknown,
+    workdir?: unknown,
+    run: string | null = null,
+    opts: { background?: unknown; log_name?: unknown } = {},
+  ): Promise<ExecResponse> {
     const rec = this.own(drone, name);
     if (typeof command !== "string" || !command.trim()) throw new RequestError("command is required", 400);
     let t = EXEC_DEFAULT_SEC;
@@ -774,22 +1072,49 @@ export class ComputeService {
     if (workdir !== undefined && (typeof workdir !== "string" || !WORKDIR_RE.test(workdir))) {
       throw new RequestError("workdir must be a folder name under /work: 1-64 chars [A-Za-z0-9._-], not starting with . or -", 400);
     }
+    if (opts.background !== undefined && typeof opts.background !== "boolean") throw new RequestError("background must be a boolean", 400);
+    const background = opts.background === true;
+    if (opts.log_name !== undefined && (!background || typeof opts.log_name !== "string" || !WORKDIR_RE.test(opts.log_name))) {
+      throw new RequestError("log_name (only with background) must be 1-64 chars [A-Za-z0-9._-], not starting with . or -", 400);
+    }
     if (!rec.readyAt || !rec.ip) throw new RequestError(`machine ${name} is not ready yet`, 409);
     let script = command;
+    let log = "";
+    if (background) {
+      const logDir = workdir !== undefined ? `${WORK_DIR}/${workdir}/${BG_LOG_DIR}` : BG_LOG_DIR_ROOT;
+      log = `${logDir}/${typeof opts.log_name === "string" ? opts.log_name : `bg-${stamp(this.now())}`}.log`;
+      script = backgroundScript(command, logDir, log);
+    }
     if (workdir !== undefined) {
       const dir = `${WORK_DIR}/${workdir}`;
       // Older machines have no helper: fall back to a plain directory.
-      // The helper also writes the folder's .hatchery-env (port range, compose project); it is sourced here.
+      // The helper also writes the folder's .hatchery-env (port range, compose project); it is sourced here,
+      // and the folder's Node version (toolchain.ts) is put on PATH.
       script =
         `if [ ! -f '${dir}/${WORKDIR_ENV}' ] && command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
         `elif [ ! -d '${dir}' ]; then mkdir -p '${dir}' || exit 1; fi\ncd '${dir}' || exit 1\n` +
-        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n${command}`;
+        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n${NODE_ENV_SNIPPET}\n${script}`;
     }
     this.use(rec.id, run, typeof workdir === "string" ? workdir : undefined);
     try {
-      const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command: script, timeoutSec: t });
+      const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command: script, timeoutSec: background ? Math.min(t, 300) : t });
       const retiring = this.deps.ledger.machine(rec.id)?.retiring;
-      return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, ...(retiring ? this.handover(drone) : {}) };
+      const handover = retiring ? this.handover(drone) : {};
+      if (!background) return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, ...handover };
+      const pid = Number(/^hatchery-bg-pid (\d+)$/m.exec(r.stdout)?.[1] ?? NaN);
+      if (r.exitCode !== 0 || !Number.isInteger(pid)) {
+        return { exitCode: r.exitCode || 1, stdout: r.stdout, stderr: r.stderr || "could not start the background command", background: true, ...handover };
+      }
+      return {
+        exitCode: 0,
+        stdout: r.stdout.replace(/^hatchery-bg-pid \d+\n?/m, ""),
+        stderr: r.stderr,
+        background: true,
+        pid,
+        log,
+        hint: `Running detached (own session, pid ${pid}). Output: \`tail -n 50 ${log}\`. Alive: \`kill -0 ${pid}\`. Stop: \`kill -- -${pid}\` (whole process group).`,
+        ...handover,
+      };
     } finally {
       this.use(rec.id, run);
     }
@@ -860,6 +1185,7 @@ export class ComputeService {
       expiresAt: m.expiresAt,
       costEur: round2(costSoFar(m, now)),
       ready: !!m.readyAt,
+      location: m.location ?? this.cfg.location,
       ...(m.destroyedAt
         ? {}
         : { retiring: !!m.retiring, idleMinutes: machineStatus(m, this.cfg, now).idleMinutes, load5: m.samples?.at(-1)?.load5 ?? null }),
@@ -894,6 +1220,8 @@ export class ComputeService {
       liveMachines: this.deps.ledger.live().length,
       hostId: this.cfg.hostId,
       location: this.cfg.location,
+      fallbackLocations: this.cfg.fallbackLocations,
+      fallbackTypes: this.cfg.fallbackTypes,
       image: this.cfg.image,
       defaultType: this.cfg.defaultType,
       idleMinutes: this.cfg.idleMinutes,

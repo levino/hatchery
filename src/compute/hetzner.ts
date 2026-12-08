@@ -76,7 +76,7 @@ interface HetznerServer {
   status: string;
   created: string;
   labels: Record<string, string>;
-  server_type: { name: string };
+  server_type: { name: string; cores?: number; cpu_type?: string };
   public_net: {
     ipv4: { ip: string } | null;
     ipv6: { ip: string } | null;
@@ -119,6 +119,14 @@ export class HetznerProvider implements ComputeProvider {
       if (!price) continue;
       const eurPerHour = Number(price.price_hourly.gross);
       if (!Number.isFinite(eurPerHour)) continue;
+      // Where else it can be created (capacity fallback, see service.ts).
+      const locations = (t.prices ?? [])
+        .map((p) => p.location)
+        .filter((name) => {
+          if (!Array.isArray(t.locations)) return true;
+          const l = t.locations.find((x) => x?.name === name);
+          return !!l && (l.deprecation === undefined || l.deprecation === null);
+        });
       offers.push({
         type: t.name,
         cores: t.cores,
@@ -127,6 +135,7 @@ export class HetznerProvider implements ComputeProvider {
         eurPerHour,
         arch: t.architecture,
         cpuType: t.cpu_type,
+        locations,
       });
     }
     offers.sort((a, b) => a.eurPerHour - b.eurPerHour || a.type.localeCompare(b.type));
@@ -138,7 +147,7 @@ export class HetznerProvider implements ComputeProvider {
       name: spec.name,
       server_type: spec.type,
       image: spec.image,
-      location: this.location,
+      location: spec.location ?? this.location,
       user_data: spec.userData,
       labels: spec.labels,
       start_after_create: true,
@@ -169,6 +178,8 @@ export class HetznerProvider implements ComputeProvider {
       type: s.server_type?.name ?? "",
       createdAt: new Date(s.created),
       labels: s.labels ?? {},
+      ...(typeof s.server_type?.cores === "number" ? { cores: s.server_type.cores } : {}),
+      ...(s.server_type?.cpu_type ? { cpuType: s.server_type.cpu_type } : {}),
     }));
   }
 
@@ -253,6 +264,38 @@ export class HetznerApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+/**
+ * What a failed create means for the caller (Hetzner error codes,
+ * https://docs.hetzner.cloud/#errors):
+ *
+ *   capacity  resource_unavailable, placement_error, HTTP 412, or HTTP 503 with
+ *             no code / "capacity" in the message: this type is sold out in this
+ *             location right now -> try another location / type.
+ *   location  "unsupported location for server type" (invalid_input /
+ *             unsupported_error): the type does not exist there -> next location.
+ *   limit     resource_limit_exceeded, server_limit_exceeded, any other
+ *             *_limit_exceeded except rate_limit_exceeded: the PROJECT is at a
+ *             limit (cores, servers, IPs). Another location changes nothing.
+ *   other     anything else (auth, invalid input, 5xx): not retried here.
+ */
+export type CreateFailure = "capacity" | "location" | "limit" | "other";
+
+export function classifyCreateError(err: unknown): CreateFailure {
+  const e = (err && typeof err === "object" ? err : {}) as { status?: unknown; code?: unknown; message?: unknown };
+  const code = typeof e.code === "string" ? e.code : "";
+  const status = typeof e.status === "number" ? e.status : 0;
+  const message = typeof e.message === "string" ? e.message : "";
+  if (code === "rate_limit_exceeded") return "other";
+  if (code === "resource_limit_exceeded" || code === "server_limit_exceeded" || /_limit_exceeded$/.test(code)) return "limit";
+  if (code === "resource_unavailable" || code === "placement_error") return "capacity";
+  if (/unsupported location/i.test(message)) return "location";
+  if (status === 412) return "capacity";
+  // A bare 503 (no error code) or one that says so is "no capacity"; a 503
+  // service_error is a provider fault and might even have created the server.
+  if (status === 503 && (!code || /capacity/i.test(message))) return "capacity";
+  return "other";
 }
 
 /** Public IPv4, else the first address ("::1") of the IPv6 /64, else "". */

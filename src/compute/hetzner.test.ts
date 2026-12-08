@@ -2,7 +2,7 @@ import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { HetznerProvider, labelValue, labelSelector } from "./hetzner.ts";
+import { HetznerApiError, HetznerProvider, classifyCreateError, labelValue, labelSelector } from "./hetzner.ts";
 
 const TOKEN = "secret-token-abc123";
 
@@ -119,8 +119,8 @@ test("offers: paginates, maps, filters and sorts by price", async () => {
   const offers = await provider().offers();
   assert.equal(seen.length, 2);
   assert.deepEqual(offers, [
-    { type: "cax11", cores: 2, ramGb: 4, diskGb: 40, eurPerHour: 0.006, arch: "arm", cpuType: "shared" },
-    { type: "ccx23", cores: 4, ramGb: 16, diskGb: 160, eurPerHour: 0.0357, arch: "x86", cpuType: "dedicated" },
+    { type: "cax11", cores: 2, ramGb: 4, diskGb: 40, eurPerHour: 0.006, arch: "arm", cpuType: "shared", locations: ["nbg1"] },
+    { type: "ccx23", cores: 4, ramGb: 16, diskGb: 160, eurPerHour: 0.0357, arch: "x86", cpuType: "dedicated", locations: ["fsn1", "nbg1"] },
   ]);
 });
 
@@ -163,6 +163,49 @@ test("create: posts the expected body and returns id + ipv4", async () => {
     labels: { "hatchery.managed": "true" },
   });
   assert.deepEqual(r, { id: "42", ip: "1.2.3.4" });
+});
+
+test("create: spec.location overrides the configured one; Hetzner errors keep status + code", async () => {
+  handler = (req) => {
+    assert.equal(JSON.parse(req.body).location, "hel1");
+    return { status: 412, body: { error: { code: "resource_unavailable", message: "no capacity" } } };
+  };
+  await assert.rejects(
+    provider().create({ name: "n", type: "cx43", image: "i", userData: "", labels: {}, location: "hel1" }),
+    (err: unknown) => err instanceof HetznerApiError && err.status === 412 && err.code === "resource_unavailable" && classifyCreateError(err) === "capacity",
+  );
+});
+
+test("classifyCreateError maps Hetzner codes", () => {
+  const e = (status: number, code: string, message = "") => Object.assign(new Error(message), { status, code });
+  assert.equal(classifyCreateError(e(412, "resource_unavailable")), "capacity");
+  assert.equal(classifyCreateError(e(503, "resource_unavailable")), "capacity");
+  assert.equal(classifyCreateError(e(412, "placement_error")), "capacity");
+  assert.equal(classifyCreateError(e(503, "", "no capacity")), "capacity");
+  assert.equal(classifyCreateError(e(503, "service_error")), "other", "provider fault, may have created the server");
+  assert.equal(classifyCreateError(e(403, "resource_limit_exceeded", "shared core limit exceeded")), "limit");
+  assert.equal(classifyCreateError(e(403, "server_limit_exceeded")), "limit");
+  assert.equal(classifyCreateError(e(403, "primary_ip_limit_exceeded")), "limit");
+  assert.equal(classifyCreateError(e(429, "rate_limit_exceeded")), "other");
+  assert.equal(classifyCreateError(e(422, "invalid_input", "unsupported location for server type")), "location");
+  assert.equal(classifyCreateError(e(401, "unauthorized")), "other");
+  assert.equal(classifyCreateError(new Error("socket hang up")), "other");
+  assert.equal(classifyCreateError(null), "other");
+});
+
+test("list: carries cores / cpu kind of the server type (project core usage)", async () => {
+  handler = () => ({
+    status: 200,
+    body: {
+      servers: [
+        { id: 1, name: "a", status: "running", created: "2026-01-01T00:00:00Z", labels: {}, server_type: { name: "cx43", cores: 8, cpu_type: "shared" }, public_net: { ipv4: { ip: "1.1.1.1" }, ipv6: null } },
+      ],
+      meta: { pagination: { next_page: null } },
+    },
+  });
+  const [m] = await provider().list({});
+  assert.equal(m.cores, 8);
+  assert.equal(m.cpuType, "shared");
 });
 
 test("create: falls back to ::1 of the IPv6 network", async () => {

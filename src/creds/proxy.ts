@@ -35,8 +35,15 @@ export class ProxyManager {
     try { unlinkSync(socketPath); } catch {}
 
     const server = createServer((req, res) => {
-      this.handleRequest(droneName, req, res);
+      try {
+        this.handleRequest(droneName, req, res);
+      } catch (err) {
+        console.error(`Proxy request failed [${droneName}]:`, err instanceof Error ? err.message : err);
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      }
     });
+    server.on("error", (err) => console.error(`Proxy socket failed [${droneName}]:`, err.message));
 
     server.listen(socketPath, () => {
       chmodSync(socketPath, 0o666);

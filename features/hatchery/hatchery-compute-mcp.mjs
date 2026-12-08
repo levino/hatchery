@@ -29,7 +29,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "1.14.0";
+const VERSION = "1.15.0";
 const PROTOCOL_VERSION = "2025-06-18";
 const SOCKET = process.env.HATCHERY_COMPUTE_SOCKET || "/var/run/hatchery-sockets/compute.sock";
 const HEARTBEAT_MS = Number(process.env.HATCHERY_COMPUTE_HEARTBEAT_MS) || 60_000;
@@ -241,6 +241,15 @@ function presentMachine(m) {
   if (!m || typeof m !== "object") return m;
   const { privateKey, ...raw } = m;
   const rest = { ...raw, ...(typeof raw.notice === "string" ? { notice: personal(raw.notice) + forwardsHint(raw.name, raw.replacedBy) } : {}) };
+  if (raw.state === "booting") {
+    // Not usable yet: no ssh setup, but say clearly that it is coming.
+    return {
+      ...rest,
+      notice:
+        `BOOTING for ${raw.bootingSec ?? "?"} s (not ready yet, usually 1-3 min). Do NOT create another machine: create waits ` +
+        `for this one and returns it (reused: true). Or call list again in a minute.`,
+    };
+  }
   let alias = null;
   try {
     alias = storeMachine(m);
@@ -261,8 +270,10 @@ function presentMachine(m) {
       `Shared work machine of this drone (other orchestrators use it too): work only in your folder ${FOLDER}. ` +
       `Once: \`ssh ${alias} hatchery-workdir ${AGENT}\` (also writes ${FOLDER}/.hatchery-env: your ports $PORT_BASE..$PORT_MAX ` +
       `and COMPOSE_PROJECT_NAME). Push code: \`git push ${alias}:${FOLDER} HEAD:main\` (updates the checkout there), then ` +
-      `install/build/test there: \`ssh ${alias} 'cd ${FOLDER} && . ./.hatchery-env && pnpm install && pnpm test'\` (exec with ` +
-      `workdir "${AGENT}" sources it for you). Never use fixed ports; prefix docker names with your folder name. ` +
+      `install/build/test there: \`ssh ${alias} 'cd ${FOLDER} && . ./.hatchery-env && eval "$(hatchery-node env)" && pnpm install && pnpm test'\` ` +
+      `(exec with workdir "${AGENT}" does both for you; hatchery-node puts the Node version of the folder's .nvmrc / ` +
+      `.node-version / package.json engines on PATH, with pnpm/yarn via corepack). Long-running things (dev server, watcher): ` +
+      `exec with background: true. Never use fixed ports; prefix docker names with your folder name. ` +
       `Docker: \`DOCKER_HOST=ssh://${alias} docker ...\`. Reach a service in the browser: forward {action:"start", port}. ` +
       `Fetch results back promptly: \`git fetch ${alias}:${FOLDER} <branch>\` — the machine is deleted when idle at the end ` +
       `of a paid hour. Do not destroy it yourself.`,
@@ -700,7 +711,8 @@ const TOOLS = [
     description:
       "Machine types you may rent (only those within the configured limits): cores, RAM, disk, EUR per started hour, " +
       "architecture, shared/dedicated vCPU. Also returns the limits. Upgrade path: cx43 (default) -> cx53 -> ccx33/ccx43 " +
-      "(dedicated, only if shared CPU is too slow).",
+      "(dedicated, only if shared CPU is too slow). `overCoreLimit: true` = larger than what the Hetzner project's core limit " +
+      "still allows (learned from its last refusal, see providerLimit): don't pick those.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: () => api("GET", "/offers"),
   },
@@ -709,7 +721,9 @@ const TOOLS = [
     description:
       "Get this drone's ONE shared work machine (root SSH, Docker, git). If the drone already has one, it is returned " +
       "(`reused: true`) — call `list` first, usually it exists. Otherwise one is created (default type from the host config, " +
-      "normally cx43) and the call blocks until it is ready (1-3 minutes). You work in " + AGENT_DIR + ": " +
+      "normally cx43) and the call blocks until it is ready (1-3 minutes); if one is still booting, create waits for it. " +
+      "When the location has no capacity the host tries other locations, then (only if you did not pass type) a smaller " +
+      "type — `note`/`placementNote` say so. A 403 is a budget or Hetzner project limit: stop and ask. You work in " + AGENT_DIR + ": " +
       "`ssh <sshAlias> hatchery-workdir " + AGENT + "` once, then `git push <sshAlias>:" + FOLDER + " HEAD:main` and run installs/" +
       "builds/tests there. Do not destroy it: the host deletes it when it is idle at the end of a paid hour. " +
       "force_new (a second machine that retires the current one for everybody) is refused unless list shows upgradeSuggested " +
@@ -768,11 +782,15 @@ const TOOLS = [
       noteSeen(r);
       const act = machines.find((m) => m && m.active);
       const retiring = machines.filter((m) => m && m.retiring).map((m) => m.name);
+      const booting = machines.filter((m) => m && m.state === "booting").map((m) => m.name);
       return {
         ...r,
         yourAgentName: AGENT,
         yourFolder: FOLDER,
         active: act ? act.name : null,
+        ...(booting.length && !act
+          ? { booting, bootingNotice: `${booting.join(", ")} is booting: call create (it waits for it and returns it) — never a second machine.` }
+          : {}),
         ...(retiring.length
           ? {
               notice:
@@ -790,8 +808,11 @@ const TOOLS = [
     description:
       "Run a shell command on a work machine as root (via the host) and return exitCode, stdout, stderr (each capped at " +
       "64 KiB, tail kept). With `workdir` it runs in /work/<workdir> (created as a push-ready git repo if missing) with that " +
-      `folder's .hatchery-env sourced ($PORT_BASE..$PORT_MAX, COMPOSE_PROJECT_NAME) — use "${AGENT}". Good for short ` +
-      "commands; for long or streaming output prefer `ssh <sshAlias>` from Bash. On a retiring machine the result carries a notice.",
+      `folder's .hatchery-env sourced ($PORT_BASE..$PORT_MAX, COMPOSE_PROJECT_NAME) and the folder's Node version on PATH ` +
+      `(.nvmrc / .node-version / package.json engines, pnpm/yarn via corepack) — use "${AGENT}". Good for short commands. ` +
+      "Anything that keeps running (dev server, watcher, `docker compose up` without -d, a long build): background: true — " +
+      "returns at once with pid and log file (`tail` it with exec, stop with `kill -- -<pid>`). Never `cmd &` in a normal " +
+      "exec. On a retiring machine the result carries a notice.",
     inputSchema: {
       type: "object",
       properties: {
@@ -799,6 +820,13 @@ const TOOLS = [
         command: str("Shell command, e.g. \"pnpm install && pnpm test\"."),
         workdir: str(`Your folder under /work: "${AGENT}" (-> ${FOLDER}).`, { pattern: WORKDIR_RE.source }),
         timeout_sec: { type: "number", description: "Kill the command after this many seconds (default 600, max 3600).", minimum: 1 },
+        background: {
+          type: "boolean",
+          description:
+            "Start detached (setsid nohup, own process group, stdin /dev/null) and return at once with pid + log path " +
+            `(${FOLDER}/.hatchery-logs/<log_name>.log with workdir).`,
+        },
+        log_name: str("background only: log file name (default bg-<timestamp>), e.g. \"dev\".", { pattern: WORKDIR_RE.source }),
       },
       required: ["machine", "command"],
       additionalProperties: false,
@@ -808,6 +836,8 @@ const TOOLS = [
         command: a.command,
         ...(a.workdir !== undefined ? { workdir: a.workdir } : {}),
         ...(a.timeout_sec !== undefined ? { timeout_sec: a.timeout_sec } : {}),
+        ...(a.background !== undefined ? { background: a.background } : {}),
+        ...(a.log_name !== undefined ? { log_name: a.log_name } : {}),
       });
       noteSeen(r);
       return r.notice ? { ...r, notice: personal(r.notice) + forwardsHint(a.machine, r.replacedBy) } : r;

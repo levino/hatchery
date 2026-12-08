@@ -38,6 +38,8 @@ function fakeAdmin() {
         liveMachines: 1,
         hostId: "testhost",
         location: "nbg1",
+        fallbackLocations: ["fsn1", "hel1"],
+        fallbackTypes: ["cx33"],
         image: "docker-ce",
         defaultType: "cx43",
         idleMinutes: 20,

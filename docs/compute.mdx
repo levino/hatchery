@@ -272,11 +272,12 @@ All bodies JSON (max 64 KiB, else 413). Every request carries `X-Hatchery-Run: <
 A run id belongs to the first drone that used it (409 from any other drone).
 Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
 403 = a limit refused, the message says which and what to do (ask the lead) — including
-`force_new`/`resize` without `upgradeSuggested` or `override`;
+`force_new`/`resize` without `upgradeSuggested` or `override`, and a Hetzner project limit
+(`resource_limit_exceeded`, `server_limit_exceeded`, any `*_limit_exceeded`; message names the code,
+"ask Levin to raise it in the Hetzner console"; no other location or type is tried);
 404 = not this drone's machine (other drones' names are never revealed);
 502 = the provider refused (message redacted, no tokens);
-503 = the provider has no capacity for that type in the location right now (Hetzner 412
-`resource_unavailable`; retried once after 5 s, nothing is left behind) — pick another offer;
+503 = no capacity anywhere after the capacity fallback (below; nothing is left behind) — pick another offer;
 504 = the machine did not become ready within `bootTimeoutSec` (it was deleted);
 500 = unexpected, generic message, details only in the host log.
 
@@ -287,20 +288,31 @@ Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
   <tbody>
     <tr><td><code>POST /heartbeat</code></td><td>–</td><td><code>{"{ ok }"}</code></td></tr>
     <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, machines, spentTodayEur, budgetLeftEur }"}</code>; <code>machines</code> = this drone's machines with the load/billing/idle view (no keys)</td></tr>
-    <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits }"}</code>. Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
-    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new?, from?, override? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one, else a new one after it is ready. With <code>force_new</code>: a replacement, or an already made one with <code>reused: true</code> (see "Several orchestrators")</td></tr>
+    <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits, providerLimit? }"}</code>; <code>Offer.locations</code> = where the type can be created, <code>overCoreLimit: true</code> = larger than the core headroom learned from the last Hetzner limit refusal (below). Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
+    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new?, from?, override? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one; if one is still booting (even one whose create request died), waits for it and returns it (<code>reused: true</code>); else a new one after it is ready (<code>note</code> = capacity fallback, if any). With <code>force_new</code>: a replacement, or an already made one with <code>reused: true</code> (see "Several orchestrators")</td></tr>
     <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, work machine first, then retiring ones</td></tr>
     <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>, deletes at once</td></tr>
-    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec? }"}</code></td><td><code>{"{ exitCode, stdout, stderr, notice?, replacedBy? }"}</code> (each capped at 64 KiB, tail kept; <code>notice</code> on a retiring machine)</td></tr>
+    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec?, background?, log_name? }"}</code></td><td><code>{"{ exitCode, stdout, stderr, notice?, replacedBy? }"}</code> (each capped at 64 KiB, tail kept; <code>notice</code> on a retiring machine); with <code>background: true</code> also <code>{"{ background, pid, log, hint }"}</code>, at once</td></tr>
     <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason, override? }"}</code></td><td><code>{"{ machine, reused, retiring, note }"}</code>: the new work machine (or, <code>reused: true</code>, the one another agent already made); <code>retiring</code> = the drone's machines now retiring. Without the run header the old machine's run is used</td></tr>
   </tbody>
 </table>
 
-`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, costEur, active, createdBecause?, notice?, replacedBy? }`
-plus the fields of the load/billing/idle view above.
+`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, state, bootingSec?, location, placementNote?, costEur, active, createdBecause?, notice?, replacedBy? }`
+plus the fields of the load/billing/idle view above. `state` is `booting` (created, readiness
+probe still running), `ready` or `retiring`; the shim shows a booting machine with a
+"do not create another" notice.
 `sshCommand` expects the private key at `keyFile` (`~/.ssh/hatchery-compute/<name>`), where the shim stores it.
 `exec`: `timeout_sec` default 600, max 3600 (400 above); 409 while the machine is not ready;
-`workdir` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (400 otherwise).
+`workdir` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (400 otherwise). With `workdir` the
+folder's `.hatchery-env` is sourced and its Node version put on PATH (`hatchery-node`, see
+"Worker image"). exec returns when the command itself is done: it runs in a subshell with stdin
+`/dev/null`, and the remote shell prints an end marker on stdout and stderr; once both arrived
+the local ssh is closed, so a process the command left in the background (`nohup x &`, a
+server without `-d`) can no longer hold the channel open until the timeout. Its later output
+is dropped. `background: true` starts the command with `setsid nohup sh -c … < /dev/null`,
+output appended to `/work/<workdir>/.hatchery-logs/<log_name>.log` (git-excluded; without
+workdir `/var/log/hatchery/`), `log_name` default `bg-<timestamp>`, and returns its pid
+(own process group: `kill -- -<pid>` stops all of it).
 `resize`: 400 without `reason` or if the machine already has that type; 403 without
 `upgradeSuggested`/`override`; if the new machine does not come up it is deleted and
 nothing retires (callers that waited for it get the error too).
@@ -308,7 +320,7 @@ nothing retires (callers that waited for it get the error too).
 ### MCP tools
 
 The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
-`features/hatchery/hatchery-compute-mcp.mjs`, version 1.14.0 with the feature) maps one tool
+`features/hatchery/hatchery-compute-mcp.mjs`, version 1.15.0 with the feature) maps one tool
 to each endpoint: `host_status`, `offers`, `create` (`force_new`, `from`, `override`), `list`,
 `exec` (`workdir`), `destroy`, `resize` (`machine` optional, `override`), plus the local
 `forward`. It sends `POST /heartbeat` every 60 s, fills in the session's agent name and the
@@ -393,6 +405,8 @@ that no longer exist.
 "compute": {
   "provider": "hetzner",
   "location": "nbg1",
+  "fallbackLocations": ["fsn1", "hel1"],
+  "fallbackTypes": ["cx33"],
   "image": "docker-ce",
   "hostId": "levin-development",
   "limits": { "dailyBudgetEur": 20, "maxMachines": 6, "maxMachinesPerDrone": 2,
@@ -424,6 +438,45 @@ jointly overshoot `maxMachines` or the budget.
 Budget check on create: `spentToday + reservedLive + eurPerHour * max_hours <= dailyBudgetEur`,
 where `reservedLive` is the cost each live machine would still accrue until its
 `expiresAt`. Hetzner bills per started hour; cost = `ceil(hours) * eurPerHour`.
+
+### Capacity fallback and Hetzner limits
+
+A failed `POST /servers` is classified by its Hetzner error code (`classifyCreateError` in
+`hetzner.ts`; `POST /servers` itself is never retried on 5xx, it may have created a server):
+
+- **capacity** (`resource_unavailable`, `placement_error`, HTTP 412, a 503 without code) → next location
+- **location** ("unsupported location for server type") → next location
+- **limit** (`resource_limit_exceeded`, `server_limit_exceeded`, other `*_limit_exceeded`, not
+  `rate_limit_exceeded`) → **403 at once**, nothing else tried
+- **other** (everything else, incl. 503 `service_error`) → 502
+
+Order: the type in `location`, then in each of `fallbackLocations` (default `fsn1`, `hel1`: same
+network zone eu-central as `nbg1`) where the type is offered (`Offer.locations`). Only if the
+caller did **not** name a `type`: then each of `fallbackTypes` (default `cx33`, the next smaller
+shared x86 type; x86 only, so images and builds stay the same) the same way, re-checked against
+limits and budget. The location is stored per machine (`location` in ledger, `list`,
+`hatchery compute list`); a fallback sets `placementNote` (returned as `note` by create, with a
+`WARNING` if the machine is smaller than asked).
+
+Hetzner has no API for the project's resource limits. On a limit refusal the service counts
+the cores of **all** servers in the project (of the refused type's vCPU kind) and stores
+`providerLimit` in the ledger: the limit is at least that and below it + the refused type's
+cores. For 7 days `GET /offers` returns it with the current usage and marks every offer of
+that kind larger than the remaining headroom `overCoreLimit: true`. The fix is in the Hetzner
+console (project → Limits), not in hatchery.
+
+### Booting machines survive a lost request
+
+The readiness probe of a new machine runs in the background, keyed by machine id, not as part
+of the HTTP request: if the request (or the agent) dies, the probe still finishes and marks the
+machine ready — or deletes it after `bootTimeoutSec`. A `create` (also `force_new`/`resize`)
+while the drone has a booting machine (not ready, not retiring) waits for it and returns it
+(`reused: true`) instead of creating a second one. After a restart of the service (e.g. a
+crash) `resumeBooting()` probes every never-ready machine again (the rest of its boot time,
+at least 60 s; a resumed probe never deletes). The reaper probes a boot-timeout candidate one
+last time (15 s) and adopts it if it is ready after all. When an older machine turns out ready
+while a newer one already is the drone's work machine, the older one retires instead of the
+newer.
 
 ## Cleanup (reaper, every 5 min inside creds-service; `hatchery compute reap` by hand)
 
@@ -638,6 +691,19 @@ once git, `/work` and the helper are in place. The helper uses `flock` (util-lin
 every Debian/Ubuntu image) for the port index; without it the index is unlocked. The load sample needs `procps` (`free`)
 and `iproute2` (`ss`); without `ss` the SSH-session count is unknown and only load
 counts as busy.
+
+Toolchain (`src/compute/toolchain.ts`, installed by cloud-init, not part of the ready check):
+
+- `git-lfs` (apt) and `git lfs install --system`: pushes and clones of LFS repos carry the files.
+- `fnm` (release pinned, sha256 per architecture checked) with `FNM_DIR=/opt/fnm`, and
+  `/usr/local/bin/hatchery-node [env|install|which] [dir]`. There is **no global node**:
+  each folder gets the version from its nearest `.nvmrc` / `.node-version`, else
+  `package.json` `engines.node` (`^20`/`20.x` → newest 20, `>=18` → newest LTS, exact
+  versions exactly), else (a `package.json` without engines) the newest LTS; nothing at all
+  without a `package.json`. Installs are serialised with `flock`; corepack is enabled once per
+  installed version (installed from npm where Node no longer bundles it), so `pnpm`/`yarn`
+  follow `packageManager`. exec with `workdir` evals `hatchery-node env`; over ssh:
+  `cd /work/<you> && eval "$(hatchery-node env)"`. Also `unzip`, `curl`, `libatomic1`.
 
 `images/worker/` — Packer template for a Hetzner snapshot with Docker, git,
 devcontainer CLI and pre-pulled base images. Without a snapshot the service uses

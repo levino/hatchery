@@ -19,6 +19,8 @@ import { dockerHostUrl, gitSshCommand, sshDownload, sshExec, waitReady } from ".
 import { rescueScript, SAMPLE_SCRIPT, WORKDIR_HELPER, workdirHelperScript, workerUserData } from "../../src/compute/cloudinit.ts";
 import { parseSample } from "../../src/compute/load.ts";
 import { forwardFiles } from "../../src/compute/forward.ts";
+import { NODE_ENV_SNIPPET, NODE_HELPER, nodeHelperScript } from "../../src/compute/toolchain.ts";
+import { backgroundScript } from "../../src/compute/cloudinit.ts";
 
 const live = process.env.HATCHERY_LIVE_SSH === "1";
 const host = process.env.HATCHERY_LIVE_SSH_HOST ?? "";
@@ -65,6 +67,8 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
     // write_files part of cloud-init: the workdir helper
     const w = await sshExec({ ...base, command: `cat > ${WORKDIR_HELPER} && chmod 755 ${WORKDIR_HELPER}`, stdin: workdirHelperScript() });
     assert.equal(w.exitCode, 0, w.stderr);
+    const nh = await sshExec({ ...base, command: `cat > ${NODE_HELPER} && chmod 755 ${NODE_HELPER}`, stdin: nodeHelperScript() });
+    assert.equal(nh.exitCode, 0, nh.stderr);
     // ... and the credential-forwarding files (part of the ready check since v2)
     for (const f of forwardFiles()) {
       const r = await sshExec({ ...base, command: `mkdir -p "$(dirname '${f.path}')" && cat > '${f.path}' && chmod ${f.permissions} '${f.path}'`, stdin: f.content });
@@ -77,12 +81,87 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
       .filter((l) => l.startsWith("  - "))
       .map((l) => JSON.parse(l.slice(4)) as string);
     for (const c of runcmd) {
-      const r = await sshExec({ ...base, command: c });
+      const r = await sshExec({ ...base, command: c, timeoutSec: 600 });
       assert.equal(r.exitCode, 0, `${c}\n${r.stderr}`);
     }
     assert.equal(await waitReady({ ...base, timeoutSec: 10, intervalSec: 0.5 }), true);
     const cfg = await sshExec({ ...base, command: "git config --system --get safe.directory; test -d /work && ! test -e /work/.git && echo plain" });
     assert.equal(cfg.stdout, "*\nplain\n");
+  });
+
+  test("exec does not hang on background processes (nohup ... &, a child holding stdout); background script detaches", async () => {
+    const t0 = Date.now();
+    const a = await sshExec({ ...base, command: "mkdir -p /tmp/bgt && cd /tmp/bgt && nohup sh -c 'sleep 60' > bg.log 2>&1 & echo started", timeoutSec: 30 });
+    assert.deepEqual([a.exitCode, a.stdout], [0, "started\n"], a.stderr);
+    const b = await sshExec({ ...base, command: "(sleep 60; echo late) & echo fg", timeoutSec: 30 });
+    assert.deepEqual([b.exitCode, b.stdout], [0, "fg\n"], b.stderr);
+    assert.ok(Date.now() - t0 < 10_000, `took ${Date.now() - t0} ms`);
+    const bg = await sshExec({ ...base, command: `mkdir -p /work/bgt && cd /work/bgt && git init -q 2>/dev/null; ${backgroundScript("echo up; exec sleep 60", "/work/bgt/.hatchery-logs", "/work/bgt/.hatchery-logs/dev.log")}`, timeoutSec: 30 });
+    assert.equal(bg.exitCode, 0, bg.stderr);
+    const pid = Number(/hatchery-bg-pid (\d+)/.exec(bg.stdout)![1]);
+    const st = await sshExec({ ...base, command: `sleep 0.5; cat /work/bgt/.hatchery-logs/dev.log; ps -o pgid= -p ${pid} | tr -d ' '; cat /work/bgt/.git/info/exclude; kill -- -${pid}; sleep 0.3; kill -0 ${pid} 2>/dev/null && echo alive || echo gone` });
+    assert.match(st.stdout, new RegExp(`started\\nup\\n${pid}\\n(.|\\n)*/\\.hatchery-logs/\\ngone\\n$`), st.stdout + st.stderr);
+    await sshExec({ ...base, command: "pkill -f 'sleep 60' || true; rm -rf /work/bgt /tmp/bgt" });
+  });
+
+  test("toolchain: git-lfs on, no global node; hatchery-node gives each folder its own Node + pnpm via corepack", async () => {
+    const lfs = await sshExec({ ...base, command: "git lfs version && git config --system --get filter.lfs.process; command -v node || echo no-global-node; command -v fnm" });
+    assert.equal(lfs.exitCode, 0, lfs.stderr);
+    assert.match(lfs.stdout, /^git-lfs\/.*\ngit-lfs filter-process\nno-global-node\n\/usr\/local\/bin\/fnm\n$/);
+    const setup = await sshExec({
+      ...base,
+      command: [
+        "mkdir -p /work/n20 /work/n22/sub",
+        "echo 20 > /work/n20/.nvmrc",
+        `printf '%s' '{"name":"x","engines":{"node":"^22.0.0"},"packageManager":"pnpm@9.15.0"}' > /work/n22/package.json`,
+      ].join(" && "),
+    });
+    assert.equal(setup.exitCode, 0, setup.stderr);
+    const which = await sshExec({ ...base, command: "hatchery-node which /work/n20; cd /work/n22/sub && hatchery-node which; hatchery-node env /tmp; echo rc=$?" });
+    assert.equal(which.stdout, "20 (/work/n20/.nvmrc)\n22 (/work/n22/package.json engines.node)\nrc=0\n", which.stderr);
+    const n20 = await sshExec({ ...base, command: `cd /work/n20 && ${NODE_ENV_SNIPPET} && node -v && echo "$HATCHERY_NODE_VERSION"`, timeoutSec: 600 });
+    assert.equal(n20.exitCode, 0, n20.stderr);
+    assert.match(n20.stdout, /^v20\.\d+\.\d+\nv20\./);
+    const n22 = await sshExec({ ...base, command: `cd /work/n22 && ${NODE_ENV_SNIPPET} && node -v && pnpm --version`, timeoutSec: 600 });
+    assert.equal(n22.exitCode, 0, n22.stderr);
+    assert.match(n22.stdout, /^v22\.\d+\.\d+\n9\.15\.0\n$/);
+    // the two folders do not see each other's node; a second call needs no install
+    const again = await sshExec({ ...base, command: `cd /work/n20 && ${NODE_ENV_SNIPPET} && node -v && command -v pnpm`, timeoutSec: 60 });
+    assert.match(again.stdout, /^v20\..*\n\/opt\/fnm\/node-versions\/v20\.[^/]+\/installation\/bin\/pnpm\n$/);
+  });
+
+  test("LFS: a push of an LFS repo into a folder works (pointers), tar of the real files leaves it clean", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hc-lfs-"));
+    try {
+      const g = (...a: string[]) =>
+        execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...a], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_SSH_COMMAND: gitSshCommand(keyPath) },
+        });
+      g("init", "-q", "-b", "main");
+      g("lfs", "install", "--local");
+      g("lfs", "track", "*.bin");
+      writeFileSync(join(dir, "big.bin"), randomBytes(4096));
+      g("add", "-A");
+      g("commit", "-q", "-m", "lfs");
+      assert.equal((await sshExec({ ...base, command: "hatchery-workdir lfs" })).exitCode, 0);
+      // no LFS server on the machine: skip the object upload, like `git push` to the work machine does in practice
+      execFileSync("git", ["-C", dir, "push", "-q", `${dockerHostUrl(host)}/work/lfs`, "HEAD:main"], {
+        encoding: "utf8",
+        env: { ...process.env, GIT_SSH_COMMAND: gitSshCommand(keyPath), GIT_LFS_SKIP_PUSH: "1" },
+      });
+      const p = await sshExec({ ...base, command: "head -c 40 /work/lfs/big.bin" });
+      assert.equal(p.stdout, "version https://git-lfs.github.com/spec/");
+      const tar = execFileSync("sh", ["-c", `cd ${dir} && git lfs ls-files -n | tar -cf - -T - | base64 -w0`], { encoding: "utf8" });
+      // what the skill tells agents: extract and `git add` exactly those files (stores them in the folder's LFS store)
+      const c = await sshExec({ ...base, command: "cd /work/lfs && base64 -d | tar -xvf - | xargs -r -d '\\n' git add -- && git status --porcelain", stdin: tar });
+      assert.equal(c.exitCode, 0, c.stderr);
+      assert.equal(c.stdout, "", c.stderr);
+      const s = await sshExec({ ...base, command: "cd /work/lfs && wc -c < big.bin && git status --porcelain" });
+      assert.equal(s.stdout, "4096\n", "real content, and git sees no change");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("hatchery-workdir: per-agent folder, idempotent, bad names refused", async () => {

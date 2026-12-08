@@ -130,6 +130,9 @@ describe("envPreamble", () => {
   test("remoteCommand without env is the command itself", () => {
     assert.equal(remoteCommand("echo hi", false), "echo hi");
     assert.match(remoteCommand("echo hi", true), /^IFS= read -r __hatchery_env .*\necho hi$/);
+    const m = remoteCommand("echo hi", true, { marker: "__hatchery_done_abc123", stdinNull: true });
+    assert.match(m, /^IFS= read -r __hatchery_env .*\n\(\necho hi\n\) <\/dev\/null\n__hatchery_rc=\$\?; printf '\\n%s:%s\\n' '__hatchery_done_abc123'/);
+    assert.throws(() => remoteCommand("x", false, { marker: "a'b" }), /invalid marker/);
   });
 });
 
@@ -232,6 +235,23 @@ describe("sshExec with a fake ssh", () => {
     assert.equal(r.timedOut, true);
     assert.equal(r.stdout, "started\n");
     assert.match(r.stderr, /timed out after 1s/);
+  });
+
+  test("returns when the command is done, even if a background process holds stdout/stderr", async () => {
+    const t0 = Date.now();
+    const r = await sshExec({ ...base, command: "echo fg; (sleep 20; echo late) & echo bg-started >&2; exit 4", timeoutSec: 15 });
+    assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
+    assert.deepEqual(r, { exitCode: 4, stdout: "fg\n", stderr: "bg-started\n", timedOut: false });
+    // nohup + redirect, the case that hung for 300 s
+    const n = await sshExec({ ...base, command: `cd ${shellQuote(dir)} && nohup sh -c 'sleep 20' > bg.log 2>&1 & echo ok`, timeoutSec: 15 });
+    assert.equal(n.stdout, "ok\n");
+    assert.equal(n.exitCode, 0);
+  });
+
+  test("without stdin the command reads /dev/null; output without trailing newline is kept as is", async () => {
+    const r = await sshExec({ ...base, command: "cat; printf 'no-newline'" });
+    assert.equal(r.stdout, "no-newline");
+    assert.equal(r.exitCode, 0);
   });
 
   test("waitReady: false on timeout, true once the marker test passes", async () => {

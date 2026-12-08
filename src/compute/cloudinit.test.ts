@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
-import { rescueScript, workdirHelperScript, workerUserData } from "./cloudinit.ts";
+import { backgroundScript, rescueScript, workdirHelperScript, workerUserData } from "./cloudinit.ts";
+import { nodeHelperScript } from "./toolchain.ts";
 import { forwardFiles } from "./forward.ts";
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7s0p4xQ+3D5Lbq9zH0mJ7c2mNfWcN1Zr8bTj6aE1F hatchery-compute-hc-x";
@@ -89,6 +90,7 @@ describe("workerUserData", () => {
     assert.deepEqual(d.write_files, [
       { path: "/var/lib/hatchery/host-id", permissions: "0644", content: "levin-development\n" },
       { path: "/usr/local/bin/hatchery-workdir", permissions: "0755", content: workdirHelperScript() },
+      { path: "/usr/local/bin/hatchery-node", permissions: "0755", content: nodeHelperScript() },
       ...forwardFiles(),
     ]);
     const runcmd = d.runcmd as string[];
@@ -111,7 +113,20 @@ describe("workerUserData", () => {
 
   test("extra packages land in the install loop", () => {
     const d = parseUserData(workerUserData({ publicKey: KEY, hostId: "h", extraPackages: ["rsync", "git", "build-essential"] }));
-    assert.ok((d.runcmd as string[]).some((c) => c.includes("for p in git rsync build-essential;")));
+    assert.ok((d.runcmd as string[]).some((c) => c.includes("for p in git git-lfs unzip curl libatomic1 rsync build-essential;")));
+  });
+
+  test("toolchain: git-lfs system-wide, fnm pinned + sha256-checked, no global node; not part of the ready check", () => {
+    const runcmd = parseUserData(workerUserData({ publicKey: KEY, hostId: "h" })).runcmd as string[];
+    const all = runcmd.join("\n");
+    assert.ok(runcmd.includes("if command -v git-lfs >/dev/null 2>&1; then git lfs install --system --skip-repo >/dev/null || true; fi"));
+    assert.match(all, /releases\/download\/v1\.39\.0\/\$z/);
+    assert.match(all, /x86_64\) z=fnm-linux\.zip; sum=[0-9a-f]{64};;/);
+    assert.match(all, /sha256sum -c -/);
+    assert.ok(!/fnm (install|default)/.test(all), "no node installed at boot");
+    assert.ok(!/fnm|lfs/.test(runcmd.at(-1)!));
+    // the toolchain comes after the package install
+    assert.ok(runcmd.findIndex((c) => c.includes("git lfs install")) > runcmd.findIndex((c) => c.includes("apt-get install")));
   });
 
   test("credential forwarding is set up and part of the ready check (forward.ts)", () => {
@@ -368,5 +383,39 @@ describe("rescueScript", () => {
 
   test("script is valid sh", () => {
     execFileSync("sh", ["-n", "-c", rescueScript("x")]);
+  });
+});
+
+describe("backgroundScript (run locally with sh)", () => {
+  test("returns at once with the pid of its own process group; output goes to the log; kill -- -pid stops it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hc-bg-"));
+    try {
+      const log = join(dir, "logs", "dev.log");
+      const t0 = Date.now();
+      const out = execFileSync("sh", ["-c", backgroundScript("echo started; echo err >&2; sleep 30", join(dir, "logs"), log)], {
+        cwd: dir,
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      assert.ok(Date.now() - t0 < 3000, "did not wait for the command");
+      const pid = Number(/^hatchery-bg-pid (\d+)$/m.exec(out)![1]);
+      for (let i = 0; i < 50 && !/err/.test(readFileSync(log, "utf8")); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.match(readFileSync(log, "utf8"), /^--- \d{4}-.*started\nstarted\nerr\n$/);
+      // own session: pgid == pid
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      assert.equal(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2], String(pid), "pgid == pid");
+      process.kill(-pid, "SIGTERM");
+      for (let i = 0; i < 50; i++) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.throws(() => process.kill(pid, 0));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

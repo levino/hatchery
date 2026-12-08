@@ -14,6 +14,7 @@
 import { READY_MARKER, shellQuote } from "./ssh.ts";
 import { FORWARD_READY_CHECK, forwardCommands, forwardFiles } from "./forward.ts";
 import { TAILNET_READY_CHECK, TS_KEY_FILE, tailnetJoinCommands } from "./tailnet.ts";
+import { NODE_HELPER, nodeHelperScript, TOOLCHAIN_PACKAGES, toolchainCommands } from "./toolchain.ts";
 
 const ED25519_RE = /^ssh-ed25519 [A-Za-z0-9+/]+={0,3}( [\x21-\x7e][\x20-\x7e]*)?$/;
 const PACKAGE_RE = /^[a-z0-9][a-z0-9.+-]{0,99}$/;
@@ -38,6 +39,29 @@ function validatePublicKey(publicKey: string): string {
     throw new Error("cloudinit: publicKey must be a single `ssh-ed25519 <base64> [comment]` line");
   }
   return k;
+}
+
+/** exec `background: true`: logs in <folder>/.hatchery-logs (git-excluded), or here without a folder. */
+export const BG_LOG_DIR = ".hatchery-logs";
+export const BG_LOG_DIR_ROOT = "/var/log/hatchery";
+
+/**
+ * Starts `command` detached and prints `hatchery-bg-pid <pid>`: own session
+ * (setsid, so it is its own process group: `kill -- -<pid>` stops all of it),
+ * nohup, stdin /dev/null, stdout+stderr appended to `log`. Nothing keeps the
+ * ssh channel open, so exec returns at once. With setsid missing (it is in
+ * util-linux, always on Debian/Ubuntu) it falls back to plain nohup.
+ */
+export function backgroundScript(command: string, logDir: string, log: string): string {
+  return [
+    `mkdir -p ${shellQuote(logDir)} || exit 1`,
+    // keep the logs out of the folder's git repo (rescue bundles, pushes)
+    `if [ -d .git ] && [ ${shellQuote(logDir)} = "$PWD/${BG_LOG_DIR}" ]; then grep -qx '/${BG_LOG_DIR}/' .git/info/exclude 2>/dev/null || { mkdir -p .git/info && echo '/${BG_LOG_DIR}/' >> .git/info/exclude; }; fi`,
+    `printf '%s\n' "--- $(date -u +%Y-%m-%dT%H:%M:%SZ) started" >> ${shellQuote(log)}`,
+    `if command -v setsid >/dev/null 2>&1; then setsid nohup sh -c ${shellQuote(command)} >> ${shellQuote(log)} 2>&1 < /dev/null &`,
+    `else nohup sh -c ${shellQuote(command)} >> ${shellQuote(log)} 2>&1 < /dev/null & fi`,
+    'echo "hatchery-bg-pid $!"',
+  ].join("\n");
 }
 
 /** Per-folder environment written by hatchery-workdir, sourced by exec with `workdir`. */
@@ -93,7 +117,12 @@ export function workdirHelperScript(workDir: string = WORK_DIR): string {
     'git -C "$d" config receive.denyCurrentBranch updateInstead',
     // Reflogs are on by default in non-bare repos; the rescue script relies on them.
     'git -C "$d" config core.logAllRefUpdates true',
+    // git-lfs is installed system-wide, but a push from the drone carries only LFS pointers and the
+    // folder has no LFS server: the updateInstead checkout must not try to download (keep pointers;
+    // copy the real files with tar, see the skill). Clones inside the folder are separate repos with full LFS.
+    'if command -v git-lfs >/dev/null 2>&1; then git -C "$d" config filter.lfs.smudge "git-lfs smudge --skip -- %f"; git -C "$d" config filter.lfs.process "git-lfs filter-process --skip"; fi',
     `ex="$d/.git/info/exclude"; mkdir -p "$d/.git/info"; grep -qx '/${WORKDIR_ENV}' "$ex" 2>/dev/null || echo '/${WORKDIR_ENV}' >> "$ex"`,
+    `grep -qx '/${BG_LOG_DIR}/' "$ex" 2>/dev/null || echo '/${BG_LOG_DIR}/' >> "$ex"`,
     `cat > "$d/${WORKDIR_ENV}.tmp" <<EOF`,
     "# written by hatchery-workdir: this folder's share of the machine. Use only these ports,",
     "# and prefix docker container/network/volume names with \\$COMPOSE_PROJECT_NAME.",
@@ -127,7 +156,7 @@ export function workerUserData(opts: {
   for (const p of extra) {
     if (!PACKAGE_RE.test(p)) throw new Error(`cloudinit: invalid package name ${q(p)}`);
   }
-  const pkgs = ["git", ...extra.filter((p) => p !== "git")];
+  const pkgs = [...new Set(["git", ...TOOLCHAIN_PACKAGES, ...extra])];
 
   // git counts as present if the binary exists (a snapshot may ship it outside dpkg).
   const install =
@@ -141,6 +170,8 @@ export function workerUserData(opts: {
   const runcmd = [
     "mkdir -p /var/lib/hatchery",
     install,
+    // git-lfs + fnm/hatchery-node (toolchain.ts); not part of the ready check.
+    ...toolchainCommands(),
     "git config --system user.name hatchery-worker",
     "git config --system user.email worker@hatchery.invalid",
     "git config --system safe.directory '*'",
@@ -181,6 +212,9 @@ export function workerUserData(opts: {
     `  - path: ${q(WORKDIR_HELPER)}`,
     `    permissions: ${q("0755")}`,
     `    content: ${q(workdirHelperScript())}`,
+    `  - path: ${q(NODE_HELPER)}`,
+    `    permissions: ${q("0755")}`,
+    `    content: ${q(nodeHelperScript())}`,
     ...forwardFiles().flatMap((f) => [
       `  - path: ${q(f.path)}`,
       `    permissions: ${q(f.permissions)}`,

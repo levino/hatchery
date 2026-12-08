@@ -242,9 +242,31 @@ test("reaper: never-ready machine is boot-timeout", async () => {
     k.ledger.updateMachine(k.ledger.machine(m.name)!.id, { readyAt: undefined });
     k.clock.t = T0 + (2 + 61) * 1000;
     k.svc.heartbeat("run-1", A);
-    const r = await reap(k.deps);
+    const probes: number[] = [];
+    const r = await reap({ ...k.deps, ssh: { ...k.deps.ssh, waitReady: async (o) => (probes.push(o.timeoutSec), false) } });
     assert.equal(r.actions[0].rule, "boot-timeout");
     assert.equal(k.ledger.machine(m.name)!.destroyReason, "boot-timeout");
+    assert.deepEqual(probes, [15], "one last probe before the delete");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("reaper: a never-ready machine that is ready after all (probe cut short) is adopted, not deleted", async () => {
+  const { k } = loadKit();
+  try {
+    const m = await machine(k);
+    const id = k.ledger.machine(m.name)!.id;
+    k.ledger.updateMachine(id, { readyAt: undefined });
+    k.clock.t = T0 + (2 + 61) * 1000;
+    k.svc.heartbeat("run-1", A);
+    const r = await reap(k.deps);
+    assert.deepEqual(r.actions, []);
+    const rec = k.ledger.machine(id)!;
+    assert.equal(rec.destroyedAt, undefined);
+    assert.ok(rec.readyAt);
+    assert.equal(k.svc.list(A).machines[0].active, true);
+    assert.ok(k.logs.some((l) => /ready after all; adopted/.test(l)));
   } finally {
     k.cleanup();
   }

@@ -29,6 +29,6 @@ docker run -d --name "$P-sshd" --network "$P" -v "$P":/keys:ro "$IMG" >/dev/null
 
 docker run --rm --network "$P" -v "$P":/keys:ro -v "$PWD":/app -w /app \
   -e HATCHERY_LIVE_SSH=1 -e HATCHERY_LIVE_SSH_HOST="$P-sshd" -e HATCHERY_LIVE_SSH_KEY=/tmp/id \
-  node:24-slim sh -c 'apt-get update -qq && apt-get install -y -qq openssh-client git procps >/dev/null 2>&1 \
+  node:24-slim sh -c 'apt-get update -qq && apt-get install -y -qq openssh-client git git-lfs procps >/dev/null 2>&1 \
     && cp /keys/id /tmp/id && chmod 600 /tmp/id \
     && node --experimental-strip-types --test tests/compute/ssh-live.test.ts'

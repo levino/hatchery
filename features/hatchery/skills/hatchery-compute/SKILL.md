@@ -24,7 +24,11 @@ say compute is not enabled for this drone, work locally (keep it light).
 - **Call `list` first.** There is normally exactly one work machine per drone, shared by all its
   agents (`active: true`). `create` returns it if it exists (`reused: true`); only if there is none
   does it create one (default type, normally `cx43`: 8 vCPU / 16 GB, about €0.03/h). Give a
-  concrete `reason`.
+  concrete `reason`. A machine with `state: "booting"` is coming: call `create` (it waits for it),
+  never make a second one.
+- **No capacity?** The host retries other locations (`fsn1`, `hel1`) by itself and, if you did not
+  pass `type`, a smaller type; `note`/`placementNote` say so (a `WARNING` = smaller than asked).
+  `offers` marks types the Hetzner project cannot take right now (`overCoreLimit`).
 - **Work only in your own folder.** Every Claude session has its own agent name — `yourAgentName`
   / `yourFolder` in `list` and `create`, e.g. `s-1a2b3c` → `/work/s-1a2b3c` (or
   `HATCHERY_AGENT_NAME` if set). Omit `agent` and you get it. Sub-agents use
@@ -41,16 +45,36 @@ say compute is not enabled for this drone, work locally (keep it light).
 ## Getting code there and running it
 
 ```bash
+git fetch origin && git rebase origin/main           # FIRST: your branch on the latest origin state
 ssh hc-mydrone-ab12 hatchery-workdir <you>           # once: push-ready git repo + .hatchery-env
 git push hc-mydrone-ab12:/work/<you> HEAD:main       # updates the checkout in /work/<you>
-ssh hc-mydrone-ab12 'cd /work/<you> && . ./.hatchery-env && pnpm install && pnpm test'
+ssh hc-mydrone-ab12 'cd /work/<you> && . ./.hatchery-env && eval "$(hatchery-node env)" && pnpm install && pnpm test'
 ```
+
+**Never push a stale branch.** A local `main` in a drone can be months old: always `git fetch
+origin` and work on a branch based on `origin/<default branch>` (check `git log -1 origin/main`)
+before pushing to the machine — and before any PR.
+
+**Node:** the machine has no global node. `hatchery-node env` picks the version from the folder's
+`.nvmrc` / `.node-version` / `package.json` `engines` (newest LTS if only a `package.json`),
+installs it once and enables corepack, so `pnpm`/`yarn` follow `packageManager`. `exec` with
+`workdir` does this for you.
+
+**Git LFS:** the machine has git-lfs, but a push from the drone carries only pointer files. If
+the build needs the real files, copy them after the push:
+`git lfs ls-files -n | tar -cf - -T - | ssh hc-… 'cd /work/<you> && tar -xvf - | xargs -r -d "\n" git add --'`.
+(In an environment, a clone on the machine fetches LFS files normally.)
 
 The `sshAlias` (`hc-…`) comes from `list`/`create`; key and ssh config are set up for you. Push
 again after new commits (`git push -f …` after a rebase); uncommitted changes are not pushed —
 commit first (a WIP commit is fine). The `exec` tool with `workdir: "<you>"` runs a command in
 `/work/<you>` (creates it if needed) with `.hatchery-env` already sourced; for long or streaming
 output use `ssh` from Bash (then source it yourself, as above).
+
+**Anything that keeps running** (dev server, watcher, `docker compose up` without `-d`, a build
+you don't want to wait for): `exec` with `background: true` (and `workdir`, `log_name`). It
+returns at once with `pid` and `log` (`/work/<you>/.hatchery-logs/<name>.log`); check with
+`exec "tail -n 50 <log>"`, stop with `kill -- -<pid>`. Don't put `cmd &` in a normal exec.
 
 ## Ports, Docker names, previews: no collisions
 
@@ -120,9 +144,11 @@ Several independent Claude sessions (orchestrators) can work in this drone at on
 
 ## Limits
 
-A refusal (`HTTP 403`) means a budget or size limit was hit. **Stop and ask your lead or the
-user.** Never work around it: no other cloud accounts, no running it on the host anyway without
-asking.
+A refusal (`HTTP 403`) means a budget or size limit was hit — or the Hetzner project's own limit
+("Hetzner project core limit reached": other servers in the project or a low limit; only Levin can
+raise it in the Hetzner console). **Stop and ask your lead or the user.** A smaller type without
+`overCoreLimit` may still fit. Never work around it: no other cloud accounts, no running it on the
+host anyway without asking.
 
 ## Lead workflow with sub-agents
 
@@ -130,7 +156,8 @@ asking.
    to its own folder on the shared machine (`/work/<you>-<sub>`) for installs, builds and tests.
 2. The lead merges the sub-agent branches locally (they are already in the shared repo), pushes
    the result to its own folder and runs the full suite there once.
-3. **One** PR to GitHub, pushed from this drone with its normal credentials.
+3. **One** PR to GitHub, pushed from this drone with its normal credentials — rebased on a fresh
+   `git fetch origin` first.
 
 ## In a hatchery environment (v2): clone and push on the machine
 
@@ -140,8 +167,8 @@ credential socket, and git/gh **on the machine** get a short-lived token through
 
 ```bash
 ssh hc-contro-ab12 hatchery-workdir <you>
-ssh hc-contro-ab12 'cd /work/<you> && git clone https://github.com/org/repo && cd repo && pnpm install && pnpm test'
-ssh hc-contro-ab12 'cd /work/<you>/repo && git push origin my-branch'
+ssh hc-contro-ab12 'cd /work/<you> && git clone https://github.com/org/repo && cd repo && eval "$(hatchery-node env)" && pnpm install && pnpm test'
+ssh hc-contro-ab12 'cd /work/<you>/repo && git fetch origin && git rebase origin/main && git push origin my-branch'
 ```
 
 - It works **only while that ssh connection is open**; the token is revoked when it ends. Without

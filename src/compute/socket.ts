@@ -98,7 +98,7 @@ export class ComputeSocketManager {
         pattern: /^\/machines\/([^/]+)\/exec$/,
         handler: async ({ drone, run, params, body }) => {
           const b = await body();
-          return s.exec(drone, name(params[0]), b.command, b.timeout_sec, b.workdir, run);
+          return s.exec(drone, name(params[0]), b.command, b.timeout_sec, b.workdir, run, { background: b.background, log_name: b.log_name });
         },
       },
       {
@@ -164,6 +164,7 @@ export class ComputeSocketManager {
     const server = createServer((req, res) => {
       void this.handle(drone, req, res);
     });
+    server.on("error", (err) => console.error(`[compute] compute.sock failed [${drone}]:`, err.message));
     server.requestTimeout = this.requestTimeoutMs;
     server.headersTimeout = 60_000;
     server.timeout = 0;

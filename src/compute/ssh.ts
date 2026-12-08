@@ -12,6 +12,7 @@
  * other host.
  */
 import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { chmod, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
@@ -209,10 +210,28 @@ class TailBuffer {
     }
   }
   toString(): string {
+    return this.text(this.limit);
+  }
+  /**
+   * The tail as text, cut before the last occurrence of `cutAt` (if given and
+   * present), then limited to `limit` bytes. Construct with some slack above
+   * `limit` when cutting, so the cut part never costs real output.
+   */
+  text(limit: number, cutAt?: string): string {
     this.#compact();
-    const body = Buffer.concat(this.#chunks).toString("utf8");
-    if (this.#dropped === 0) return body;
-    return `[hatchery: output truncated, first ${this.#dropped} bytes dropped, last ${this.limit} kept]\n${body}`;
+    let buf = Buffer.concat(this.#chunks);
+    if (cutAt) {
+      const i = buf.lastIndexOf(cutAt);
+      if (i >= 0) buf = buf.subarray(0, i);
+    }
+    let dropped = this.#dropped;
+    if (buf.length > limit) {
+      dropped += buf.length - limit;
+      buf = buf.subarray(buf.length - limit);
+    }
+    const body = buf.toString("utf8");
+    if (dropped === 0) return body;
+    return `[hatchery: output truncated, first ${dropped} bytes dropped, last ${limit} kept]\n${body}`;
   }
 }
 
@@ -243,10 +262,25 @@ export function envPreamble(env: Record<string, string>): string {
  * one line from stdin (the preamble) and evals it; the rest of stdin belongs
  * to the command. `read` reads byte by byte from a pipe, so it never consumes
  * more than that first line.
+ *
+ * With `marker`, the command runs in a subshell and the remote shell then
+ * prints `\n<marker>:<exit code>\n` on stdout AND stderr. sshExec returns as
+ * soon as it has seen both, instead of waiting for the channel to close: a
+ * background process the command started (`nohup x &`, a dev server, docker
+ * compose up without -d...) inherits the channel's stdout/stderr and would
+ * otherwise keep the exec hanging until its timeout. With `stdinNull` the
+ * command's stdin is /dev/null, so nothing it starts waits on the channel's
+ * stdin either.
  */
-export function remoteCommand(command: string, hasEnv: boolean): string {
-  if (!hasEnv) return command;
-  return `IFS= read -r __hatchery_env && eval "$__hatchery_env" && unset __hatchery_env || exit 125\n${command}`;
+export function remoteCommand(command: string, hasEnv: boolean, opts: { marker?: string; stdinNull?: boolean } = {}): string {
+  const pre = hasEnv ? "IFS= read -r __hatchery_env && eval \"$__hatchery_env\" && unset __hatchery_env || exit 125\n" : "";
+  if (!opts.marker) return pre + command;
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(opts.marker)) throw new Error("ssh: invalid marker");
+  return (
+    pre +
+    `(\n${command}\n)${opts.stdinNull ? " </dev/null" : ""}\n` +
+    `__hatchery_rc=$?; printf '\\n%s:%s\\n' '${opts.marker}' "$__hatchery_rc"; printf '\\n%s:%s\\n' '${opts.marker}' "$__hatchery_rc" >&2; exit "$__hatchery_rc"`
+  );
 }
 
 export interface ExecResult {
@@ -256,11 +290,35 @@ export interface ExecResult {
   timedOut: boolean;
 }
 
+/** Watches one output stream for `\n<marker>:<rc>\n` (which may arrive split across chunks). */
+class MarkerScan {
+  #tail = "";
+  #re: RegExp;
+  rc: number | null = null;
+  constructor(marker: string) {
+    this.#re = new RegExp(`\n${marker}:(\\d+)\n`);
+  }
+  push(chunk: Buffer): void {
+    if (this.rc !== null) return;
+    const text = this.#tail + chunk.toString("latin1");
+    const m = this.#re.exec(text);
+    if (m) this.rc = Number(m[1]);
+    else this.#tail = text.slice(-96);
+  }
+}
+
+/** Room for the marker line (and a little output a background process wrote after it) above OUTPUT_LIMIT. */
+const MARKER_SLACK = 4096;
+
 /**
  * Run `command` on the machine via the remote user's login shell.
  * exitCode is the remote exit code, 255 for ssh/connection errors, 124 on
  * timeout (the local ssh is killed; the remote process may keep running until
  * sshd notices the closed channel).
+ *
+ * Returns when the command itself has finished, even if processes it started
+ * in the background still hold the channel open (see remoteCommand); their
+ * later output is dropped. Without `stdin`, the command's stdin is /dev/null.
  */
 export function sshExec(opts: {
   host: string;
@@ -275,26 +333,53 @@ export function sshExec(opts: {
 }): Promise<ExecResult> {
   const hasEnv = !!opts.env && Object.keys(opts.env).length > 0;
   const preamble = hasEnv ? envPreamble(opts.env!) + "\n" : "";
+  const marker = `__hatchery_done_${randomBytes(9).toString("hex")}`;
   const args = [
     ...sshArgs({ host: opts.host, keyPath: opts.keyPath, user: opts.user, connectTimeoutSec: opts.connectTimeoutSec }),
-    remoteCommand(opts.command, hasEnv),
+    remoteCommand(opts.command, hasEnv, { marker, stdinNull: opts.stdin === undefined }),
   ];
   const timeoutMs = Math.max(1, opts.timeoutSec ?? DEFAULT_EXEC_TIMEOUT_SEC) * 1000;
 
   return new Promise((resolve, reject) => {
     const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
-    const out = new TailBuffer(OUTPUT_LIMIT);
-    const err = new TailBuffer(OUTPUT_LIMIT);
-    let timedOut = false;
+    // Slack for the marker line, cut off again in finish().
+    const out = new TailBuffer(OUTPUT_LIMIT + MARKER_SLACK);
+    const err = new TailBuffer(OUTPUT_LIMIT + MARKER_SLACK);
+    const outScan = new MarkerScan(marker);
+    const errScan = new MarkerScan(marker);
     let settled = false;
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
+    const finish = (exitCode: number, timedOut: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Don't wait for 'close': a process that inherited the pipes (locally or
+      // through the channel) could hold them open.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      let stderr = err.text(OUTPUT_LIMIT, `\n${marker}:`);
+      if (timedOut) {
+        stderr += `${stderr && !stderr.endsWith("\n") ? "\n" : ""}[hatchery: timed out after ${timeoutMs / 1000}s, killed]\n`;
+      }
+      resolve({ exitCode, stdout: out.text(OUTPUT_LIMIT, `\n${marker}:`), stderr, timedOut });
+    };
 
-    child.stdout.on("data", (c: Buffer) => out.push(c));
-    child.stderr.on("data", (c: Buffer) => err.push(c));
+    const timer = setTimeout(() => finish(124, true), timeoutMs);
+
+    const done = () => {
+      if (outScan.rc !== null && errScan.rc !== null) finish(outScan.rc, false);
+    };
+    child.stdout.on("data", (c: Buffer) => {
+      out.push(c);
+      outScan.push(c);
+      done();
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      err.push(c);
+      errScan.push(c);
+      done();
+    });
     // The remote side may exit without reading stdin; that's not an error.
     child.stdin.on("error", () => {});
     child.on("error", (e) => {
@@ -304,16 +389,7 @@ export function sshExec(opts: {
       reject(new Error(`ssh: could not start: ${e.message}`));
     });
     child.on("close", (code, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      let exitCode = code ?? (signal ? 255 : 0);
-      let stderr = err.toString();
-      if (timedOut) {
-        exitCode = 124;
-        stderr += `${stderr && !stderr.endsWith("\n") ? "\n" : ""}[hatchery: timed out after ${timeoutMs / 1000}s, killed]\n`;
-      }
-      resolve({ exitCode, stdout: out.toString(), stderr, timedOut });
+      finish(outScan.rc ?? errScan.rc ?? code ?? (signal ? 255 : 0), false);
     });
 
     child.stdin.end(preamble + (opts.stdin ?? ""));

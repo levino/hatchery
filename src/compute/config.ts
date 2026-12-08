@@ -22,6 +22,10 @@ export const DEFAULT_LIMITS: Limits = {
 };
 
 export const DEFAULT_TYPE = "cx43";
+/** Same network zone (eu-central) as the default location nbg1. */
+export const DEFAULT_FALLBACK_LOCATIONS = ["fsn1", "hel1"];
+/** Next smaller shared x86 type; only for creates that did not name a type. */
+export const DEFAULT_FALLBACK_TYPES = ["cx33"];
 
 /** Ledger and keys live here. */
 export function computeDir(socketDir: string): string {
@@ -50,6 +54,15 @@ function str(o: Record<string, unknown>, key: string, path: string, def: string)
   if (v === undefined) return def;
   if (typeof v !== "string" || !v.trim()) fail(`${path}${key} must be a non-empty string`);
   return v.trim();
+}
+
+function strList(o: Record<string, unknown>, key: string, def: string[]): string[] {
+  const v = o[key];
+  if (v === undefined) return [...def];
+  if (!Array.isArray(v) || v.some((x) => typeof x !== "string" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(x))) {
+    fail(`${key} must be an array of names like "fsn1" / "cx33"`);
+  }
+  return [...new Set(v as string[])];
 }
 
 /**
@@ -109,11 +122,14 @@ export function loadComputeConfig(
     );
   }
 
+  const location = str(raw, "location", "", "nbg1");
   return {
     enabled: !!hetznerToken,
     provider: "hetzner",
     hetznerToken,
-    location: str(raw, "location", "", "nbg1"),
+    location,
+    fallbackLocations: strList(raw, "fallbackLocations", DEFAULT_FALLBACK_LOCATIONS).filter((l) => l !== location),
+    fallbackTypes: strList(raw, "fallbackTypes", DEFAULT_FALLBACK_TYPES),
     image: str(raw, "image", "", "docker-ce"),
     hostId,
     limits,

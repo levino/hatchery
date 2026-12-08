@@ -31,6 +31,10 @@ export class FakeProvider implements ComputeProvider {
   /** Assign the IP only on the n-th list() call after create (0 = in create()). */
   ipAfterLists = 0;
   failCreate: Error | null = null;
+  /** Clock for createdAt (makeKit: the kit's fake clock). */
+  now: () => Date = () => new Date();
+  /** Locations create() was called with, in order. */
+  locations: (string | undefined)[] = [];
   private pendingIp = new Map<string, { ip: string; lists: number }>();
 
   async offers(): Promise<Offer[]> {
@@ -38,6 +42,7 @@ export class FakeProvider implements ComputeProvider {
   }
   async create(spec: CreateSpec): Promise<{ id: string; ip: string }> {
     if (this.createDelayMs) await new Promise((r) => setTimeout(r, this.createDelayMs));
+    this.locations.push(spec.location);
     if (this.failCreate) throw this.failCreate;
     this.created.push(spec);
     const id = String(++this.seq);
@@ -49,7 +54,7 @@ export class FakeProvider implements ComputeProvider {
       ip: late ? "" : ip,
       status: "running",
       type: spec.type,
-      createdAt: new Date(),
+      createdAt: this.now(),
       labels: { ...spec.labels },
     });
     if (late) this.pendingIp.set(id, { ip, lists: 0 });
@@ -135,6 +140,8 @@ export function testConfig(over: Partial<ComputeConfig> = {}): ComputeConfig {
     provider: "hetzner",
     hetznerToken: HETZNER_TOKEN,
     location: "nbg1",
+    fallbackLocations: ["fsn1", "hel1"],
+    fallbackTypes: ["cx22"],
     image: "docker-ce",
     hostId: "testhost",
     limits: { dailyBudgetEur: 20, maxMachines: 6, maxMachinesPerDrone: 3, maxCores: 16, maxHours: 8, defaultHours: 2 },
@@ -179,6 +186,7 @@ export function makeKit(over: {
   const running = ["hatchery-org-alpha", "hatchery-org-beta"];
   const logs: string[] = [];
   const clock = { t: Date.parse("2026-12-08T10:00:00.000Z") };
+  provider.now = () => new Date(clock.t);
   let rnd = 0;
   const cfg = testConfig(over.cfg);
   const deps: ComputeDeps = {

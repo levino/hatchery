@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
 import { LABEL, LimitError, RequestError } from "./types.ts";
-import { HETZNER_TOKEN, captureConsole, makeKit } from "./testkit.ts";
+import { join } from "node:path";
+import { HETZNER_TOKEN, captureConsole, makeKit, type Kit } from "./testkit.ts";
+import { ComputeService } from "./service.ts";
 
 const A = "hatchery-org-alpha";
 const B = "hatchery-org-beta";
@@ -127,48 +129,121 @@ test("create: a failed provider create frees the reservation", async () => {
   }
 });
 
-function capacityError() {
-  return Object.assign(new Error("Hetzner POST /servers -> HTTP 412 (resource_unavailable: error during placement)"), {
-    status: 412,
-    code: "resource_unavailable",
-  });
+function capacityError(status = 412, code = "resource_unavailable") {
+  return Object.assign(new Error(`Hetzner POST /servers -> HTTP ${status} (${code}: error during placement)`), { status, code });
 }
 
-test("create: provider without capacity (412) is retried once", async () => {
-  const k = makeKit({ deps: { capacityRetryMs: 5 } });
+test("create: no capacity in the location -> next fallback location (same zone), recorded and noted", async () => {
+  const k = makeKit();
   try {
     const orig = k.provider.create.bind(k.provider);
-    let n = 0;
     k.provider.create = async (spec) => {
-      if (++n === 1) throw capacityError();
+      if (spec.location === "nbg1") throw capacityError(503, "resource_unavailable");
       return orig(spec);
     };
-    const { machine } = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
-    assert.equal(n, 2);
-    assert.equal(machine.ready, true);
+    const r = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    assert.equal(r.machine.ready, true);
+    assert.equal(r.machine.location, "fsn1");
+    assert.equal(r.machine.type, "ccx23");
+    assert.match(r.note!, /ccx23 in nbg1: no capacity \(resource_unavailable\)\. Created in fsn1 instead/);
+    assert.equal(k.ledger.machine(r.machine.name)!.location, "fsn1");
+    assert.equal((await k.svc.listAll())[0].location, "fsn1");
   } finally {
     k.cleanup();
   }
 });
 
-test("create: persistent 412 fails with 503 naming type and location; nothing left behind", async () => {
-  const k = makeKit({ deps: { capacityRetryMs: 5 } });
+test("create: default type sold out everywhere -> fallback type with a warning; a pinned type never falls back", async () => {
+  const k = makeKit();
   try {
-    let n = 0;
+    const orig = k.provider.create.bind(k.provider);
+    k.provider.create = async (spec) => {
+      if (spec.type === "cx43") throw capacityError(412, "placement_error");
+      return orig(spec);
+    };
+    await rejectsStatus(k.svc.create(A, "r", { type: "cx43", reason: "pinned" }), 503, /no capacity for cx43 right now \(tried: cx43 in nbg1: no capacity \(placement_error\); cx43 in fsn1.*hel1/);
+    assert.equal(k.ledger.state().machines.length, 0);
+    assert.equal(k.svc.budget().budgetLeftEur, 20);
+    const r = await k.svc.create(A, "r", { reason: "default" });
+    assert.equal(r.machine.type, "cx22");
+    assert.equal(r.machine.cores, 2);
+    assert.equal(r.machine.location, "nbg1");
+    assert.match(r.note!, /WARNING: created a cx22 \(2 vCPU \/ 4 GB\) instead of cx43 \(8 vCPU \/ 16 GB\)/);
+    assert.match(r.machine.placementNote!, /WARNING/);
+    // the ledger carries the smaller type's price/cores, not the default's
+    assert.equal(k.ledger.machine(r.machine.name)!.eurPerHour, 0.01);
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("create: a location the type is not offered in is skipped; 'unsupported location' moves on too", async () => {
+  const k = makeKit();
+  try {
+    const orig = k.provider.offers.bind(k.provider);
+    k.provider.offers = async () => (await orig()).map((o) => ({ ...o, locations: ["nbg1", "hel1"] }));
+    const create = k.provider.create.bind(k.provider);
+    k.provider.create = async (spec) => {
+      if (spec.location === "nbg1") throw Object.assign(new Error("unsupported location for server type"), { status: 422, code: "invalid_input" });
+      return create(spec);
+    };
+    const r = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    assert.equal(r.machine.location, "hel1");
+    assert.deepEqual(k.provider.locations, ["hel1"], "fsn1 not tried (nbg1 threw before create() recorded it)");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("create: project core limit -> 403 at once (no other location), limit learned, offers flag bigger types", async () => {
+  const k = makeKit();
+  try {
+    // two foreign servers in the project use 6 shared cores
+    for (const [id, cores] of [["900", 4], ["901", 2]] as const) {
+      k.provider.machines.set(id, { id, name: `other-${id}`, ip: "1.1.1.1", status: "running", type: "cx33", createdAt: new Date(), labels: {}, cores, cpuType: "shared" });
+    }
+    let calls = 0;
     k.provider.create = async () => {
-      n++;
-      throw capacityError();
+      calls++;
+      throw Object.assign(new Error("Hetzner POST /servers -> HTTP 403 (resource_limit_exceeded: shared core limit exceeded)"), {
+        status: 403,
+        code: "resource_limit_exceeded",
+      });
     };
     await rejectsStatus(
-      k.svc.create(A, "r", { type: "ccx23", reason: "x" }),
-      503,
-      /Hetzner has no capacity for ccx23 in nbg1 right now — pick another type from offers/,
+      k.svc.create(A, "r", { reason: "x" }),
+      403,
+      /Hetzner project core limit reached \(resource_limit_exceeded\).*ask Levin to raise it in the Hetzner console.*In use now: 6 shared cores; this cx43 needs 8/s,
     );
-    assert.equal(n, 2);
+    assert.equal(calls, 1, "no retry in other locations or types");
     assert.equal(k.ledger.state().machines.length, 0);
-    assert.deepEqual(existsSync(k.ledger.keysDir()) ? readdirSync(k.ledger.keysDir()) : [], []);
-    // the reservation was released: the full budget is available again
-    assert.equal(k.svc.budget().budgetLeftEur, 20);
+    const pl = k.ledger.providerLimit()!;
+    assert.equal(pl.coresInUse, 6);
+    assert.equal(pl.maxCores, 13);
+    const o = await k.svc.offers();
+    const flagged = o.offers.filter((x) => x.overCoreLimit).map((x) => x.type);
+    assert.deepEqual(flagged, ["cx43", "cx53"], "shared types with more than 7 cores; dedicated ccx23 unaffected");
+    assert.equal(o.providerLimit!.headroomCores, 7);
+    // server_limit_exceeded is a limit too
+    k.provider.create = async () => {
+      throw Object.assign(new Error("server limit exceeded"), { status: 403, code: "server_limit_exceeded" });
+    };
+    await rejectsStatus(k.svc.create(A, "r", { type: "cx22", reason: "x" }), 403, /project server limit reached \(server_limit_exceeded\)/);
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("create: other provider errors are a 502 without retries", async () => {
+  const k = makeKit();
+  try {
+    let calls = 0;
+    k.provider.create = async () => {
+      calls++;
+      throw Object.assign(new Error("Hetzner POST /servers -> HTTP 503 (service_error: oops)"), { status: 503, code: "service_error" });
+    };
+    await rejectsStatus(k.svc.create(A, "r", { reason: "x" }), 502, /provider refused/);
+    assert.equal(calls, 1);
   } finally {
     k.cleanup();
   }
@@ -431,7 +506,7 @@ test("exec: workdir runs in /work/<workdir>, created by hatchery-workdir; counts
     await k.svc.exec(A, m.name, "npm test", undefined, "tester-1", "run-2");
     const cmd = k.ssh.calls.at(-1)!.command;
     assert.match(cmd, /^if \[ ! -f '\/work\/tester-1\/\.hatchery-env' \] && .*\/usr\/local\/bin\/hatchery-workdir 'tester-1'/);
-    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nnpm test$/);
+    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nif \[ -x \/usr\/local\/bin\/hatchery-node \]; then __hn=\$\(\/usr\/local\/bin\/hatchery-node env\) && eval "\$__hn"; unset __hn; fi\nnpm test$/);
     const v = k.svc.list(A).machines[0];
     assert.equal(v.idleMinutes, 0);
     assert.deepEqual(v.agents.sort(), ["tester-1"]); // lead's create was 25 min ago
@@ -440,6 +515,30 @@ test("exec: workdir runs in /work/<workdir>, created by hatchery-workdir; counts
     }
     await k.svc.exec(A, m.name, "uptime");
     assert.equal(k.ssh.calls.at(-1)!.command, "uptime");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("exec background: detached via setsid nohup, log under the folder, returns pid + log at once", async () => {
+  const k = makeKit({ ssh: { exec: (c) => (/hatchery-bg-pid/.test(c.command) ? { stdout: "hatchery-bg-pid 4242\n" } : {}) } });
+  try {
+    const m = (await k.svc.create(A, "run-1", { reason: "x" })).machine;
+    const r = await k.svc.exec(A, m.name, "pnpm dev --port $PORT_BASE", undefined, "lead", "run-1", { background: true, log_name: "dev" });
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.pid, 4242);
+    assert.equal(r.log, "/work/lead/.hatchery-logs/dev.log");
+    assert.equal(r.stdout, "");
+    assert.match(r.hint!, /kill -- -4242/);
+    const cmd = k.ssh.calls.at(-1)!.command;
+    assert.match(cmd, /hatchery-node env/, "the folder's node is on PATH for the background command too");
+    assert.match(cmd, /setsid nohup sh -c 'pnpm dev --port \$PORT_BASE' >> '\/work\/lead\/\.hatchery-logs\/dev\.log' 2>&1 < \/dev\/null &/);
+    // default log name, no folder
+    const r2 = await k.svc.exec(A, m.name, "sleep 100", undefined, undefined, null, { background: true });
+    assert.match(r2.log!, /^\/var\/log\/hatchery\/bg-2026-12-08T10-00-00-000Z\.log$/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { background: "yes" }), 400, /background must be a boolean/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { background: true, log_name: "../x" }), 400, /log_name/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { log_name: "dev" }), 400, /only with background/);
   } finally {
     k.cleanup();
   }
@@ -599,6 +698,119 @@ test("handover: exec/list/host_status on a retiring machine carry a notice namin
     // the new machine is gone too: the notice says there is none
     await k.svc.destroy(A, r.machine.name);
     assert.match((await k.svc.exec(A, old.name, "true")).notice!, /no active work machine/);
+  } finally {
+    k.cleanup();
+  }
+});
+
+// --- booting machines (a create whose request / service died mid-boot) -------
+
+/** A machine whose create went through but whose readiness probe never finished (service crashed). */
+async function bootingRecord(k: Kit, name: string, drone = A, minutesAgo = 1) {
+  const labels = { [LABEL.managed]: "true", [LABEL.host]: "testhost", [LABEL.drone]: drone };
+  const created = await k.provider.create({ name, type: "cx43", image: "docker-ce", userData: "", labels });
+  await k.deps.ssh.generateKeyPair(k.ledger.keysDir(), name);
+  const at = k.clock.t - minutesAgo * 60_000;
+  k.ledger.addMachine({
+    id: created.id,
+    name,
+    provider: "hetzner",
+    drone,
+    agent: "lead",
+    run: "run-0",
+    type: "cx43",
+    cores: 8,
+    ramGb: 16,
+    eurPerHour: 0.03,
+    location: "nbg1",
+    reason: "interrupted create",
+    ip: created.ip,
+    createdAt: new Date(at).toISOString(),
+    expiresAt: new Date(at + 2 * 3_600_000).toISOString(),
+    keyPath: join(k.ledger.keysDir(), name),
+    createdBecause: "first work machine of the drone",
+  });
+  return created.id;
+}
+
+async function until(fn: () => boolean, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!fn() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+  return fn();
+}
+
+test("booting: list shows it; create after a restart waits for it and returns it (reused), no second machine", async () => {
+  const k = makeKit({ deps: { resumeMinSec: 1 } });
+  try {
+    await bootingRecord(k, "hc-alpha-boot1");
+    const svc = new ComputeService(k.deps); // the restarted service
+    const l = svc.list(A).machines[0];
+    assert.equal(l.state, "booting");
+    assert.equal(l.ready, false);
+    assert.equal(l.active, false);
+    assert.equal(l.bootingSec, 60);
+    const r = await svc.create(A, "run-1", { reason: "again" });
+    assert.equal(r.reused, true);
+    assert.equal(r.machine.name, "hc-alpha-boot1");
+    assert.equal(r.machine.state, "ready");
+    assert.equal(r.machine.active, true);
+    assert.match(r.note!, /still booting; waited until it was ready/);
+    assert.equal(k.provider.created.length, 1, "no new machine");
+    assert.equal(svc.list(A).machines.filter((m) => m.retiring).length, 0);
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("booting: resumeBooting finishes the probe in the background; force_new waits for a booting machine too", async () => {
+  const k = makeKit({ deps: { resumeMinSec: 1 } });
+  try {
+    const id = await bootingRecord(k, "hc-alpha-boot2");
+    const svc = new ComputeService(k.deps);
+    assert.equal(svc.resumeBooting(), 1);
+    assert.ok(await until(() => !!k.ledger.machine(id)!.readyAt), "marked ready without any request");
+    assert.equal(svc.resumeBooting(), 0);
+
+    await bootingRecord(k, "hc-alpha-boot3", B);
+    const svc2 = new ComputeService(k.deps);
+    const r = await svc2.create(B, "run-b", { reason: "bigger", force_new: true, override: true });
+    assert.equal(r.reused, true);
+    assert.equal(r.machine.name, "hc-alpha-boot3");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("booting: an older machine that turns out ready after a newer one exists retires itself", async () => {
+  const k = makeKit({ deps: { resumeMinSec: 1 } });
+  try {
+    const newer = (await k.svc.create(A, "run-1", { reason: "second create" })).machine;
+    const oldId = await bootingRecord(k, "hc-alpha-old", A, 5);
+    const svc = new ComputeService(k.deps);
+    svc.resumeBooting();
+    assert.ok(await until(() => !!k.ledger.machine(oldId)!.readyAt));
+    assert.equal(k.ledger.machine(oldId)!.retiring, true);
+    const l = svc.list(A).machines;
+    assert.equal(l.find((m) => m.active)!.name, newer.name);
+    assert.equal(l.find((m) => m.name === "hc-alpha-old")!.state, "retiring");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("booting: the probe outlives the request; a failed resumed probe leaves the machine to the reaper", async () => {
+  let up = false;
+  const k = makeKit({ ssh: { ready: () => up }, deps: { resumeMinSec: 0.01 } });
+  try {
+    const id = await bootingRecord(k, "hc-alpha-slow");
+    const svc = new ComputeService(k.deps);
+    svc.resumeBooting();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(k.ledger.machine(id)!.destroyedAt, undefined, "not deleted by a resumed probe");
+    up = true;
+    const r = await svc.create(A, "run-1", { reason: "x" });
+    assert.equal(r.machine.name, "hc-alpha-slow");
+    assert.equal(r.reused, true);
   } finally {
     k.cleanup();
   }

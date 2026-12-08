@@ -40,6 +40,10 @@ export interface Offer {
   arch: string;
   /** "dedicated" or "shared" vCPU. */
   cpuType: string;
+  /** Locations where the type can be created right now (absent = unknown, try anyway). */
+  locations?: string[];
+  /** offers(): the type is larger than the project's learned core headroom (see ProviderLimit). */
+  overCoreLimit?: boolean;
 }
 
 export interface CreateSpec {
@@ -51,6 +55,8 @@ export interface CreateSpec {
   /** cloud-init user-data. */
   userData: string;
   labels: Record<string, string>;
+  /** Default: the provider's configured location. */
+  location?: string;
 }
 
 export interface ProviderMachine {
@@ -62,6 +68,9 @@ export interface ProviderMachine {
   type: string;
   createdAt: Date;
   labels: Record<string, string>;
+  /** Cores / vCPU kind of its type, if the provider says (for the project core usage). */
+  cores?: number;
+  cpuType?: string;
 }
 
 export interface ComputeProvider {
@@ -95,6 +104,16 @@ export interface ComputeConfig {
   hetznerToken: string;
   /** Hetzner location, default "nbg1". */
   location: string;
+  /**
+   * Tried in order when `location` has no capacity for the type (same network
+   * zone, eu-central). Default ["fsn1", "hel1"]; [] = no fallback.
+   */
+  fallbackLocations: string[];
+  /**
+   * Tried in order when the DEFAULT type has no capacity in any location
+   * (never when the caller named a type). Default ["cx33"].
+   */
+  fallbackTypes: string[];
   /** Image name or snapshot id. Default "docker-ce" (Hetzner app image). */
   image: string;
   /** Identifies this host in labels, default os.hostname(). */
@@ -151,6 +170,10 @@ export interface MachineRecord {
   run: string;
   type: string;
   cores: number;
+  /** Provider location it runs in (absent on records from before 1.15 = cfg.location). */
+  location?: string;
+  /** Capacity fallback: why it runs in another location / as a smaller type than asked. */
+  placementNote?: string;
   /** RAM of the machine type in GB (for the Machine view). */
   ramGb?: number;
   eurPerHour: number;
@@ -213,10 +236,31 @@ export interface RunRecord {
   lastSeen: string; // ISO
 }
 
+/**
+ * What the provider told us about the project's resource limit the last time
+ * it refused a create with resource_limit_exceeded. Hetzner has no API for the
+ * project limits, so this is the only way to know them: the limit is at least
+ * `coresInUse` and below `coresInUse + requestedCores`.
+ */
+export interface ProviderLimit {
+  at: string; // ISO
+  code: string;
+  message: string;
+  type: string;
+  requestedCores: number;
+  /** "shared" | "dedicated" of the refused type; usage was counted for this kind only, if known. */
+  cpuType: string;
+  /** Cores of the project's servers at that moment (all servers, not only ours). */
+  coresInUse: number;
+  /** Upper bound of the limit: coresInUse + requestedCores - 1. */
+  maxCores: number;
+}
+
 export interface ComputeState {
   version: 1;
   machines: MachineRecord[];
   runs: RunRecord[];
+  providerLimit?: ProviderLimit;
 }
 
 // ---------------------------------------------------------------------------

@@ -82,7 +82,12 @@ export class Ledger {
       return emptyState();
     }
     // Older state files may still carry a `repos` field (removed code flow): ignored, dropped on the next save.
-    return { version: 1, machines: parsed.machines, runs: parsed.runs ?? [] };
+    return {
+      version: 1,
+      machines: parsed.machines,
+      runs: parsed.runs ?? [],
+      ...(parsed.providerLimit ? { providerLimit: parsed.providerLimit } : {}),
+    };
   }
 
   private save(state: ComputeState): void {
@@ -170,6 +175,17 @@ export class Ledger {
 
   liveForDrone(drone: string): MachineRecord[] {
     return this.live().filter((m) => m.drone === drone);
+  }
+
+  /** Last limit refusal of the provider (see ProviderLimit). */
+  providerLimit(): ComputeState["providerLimit"] {
+    return this.state().providerLimit;
+  }
+
+  setProviderLimit(l: NonNullable<ComputeState["providerLimit"]>): void {
+    this.mutate((s) => {
+      s.providerLimit = l;
+    });
   }
 
   /** Records that run `run` of drone `drone` is alive at `now`. */

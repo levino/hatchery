@@ -17,6 +17,8 @@ const requests = [];
 const machines = new Map();
 /** Names the fake service reports as retiring (with replacedBy/notice). */
 const retiring = new Map();
+/** Names the fake service reports as still booting. */
+const booting = new Set();
 let portBase = 0;
 
 function machine(name, ip) {
@@ -47,6 +49,7 @@ before(async () => {
       if (req.method === "GET" && req.url === "/machines") {
         const list = [...machines.values()].map((m) => {
           const r = retiring.get(m.name);
+          if (booting.has(m.name)) return { ...m, active: false, retiring: false, ready: false, state: "booting", bootingSec: 42 };
           return r ? { ...m, active: false, retiring: true, replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`ssh ${r} hatchery-workdir <agent>\` once, then \`git push ${r}:/work/<agent> HEAD:main\`.` } : { ...m, active: true, retiring: false };
         });
         return json(200, { machines: list });
@@ -146,7 +149,7 @@ test("initialize, tools/list, ping, unknown method, tools/call + run header", as
   assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "force_new", "from", "max_hours", "override", "reason", "type"]);
   assert.deepEqual(tool("resize").inputSchema.required, ["type", "reason"]);
   assert.deepEqual(tool("forward").inputSchema.properties.action.enum, ["start", "list", "stop"]);
-  assert.deepEqual(Object.keys(tool("exec").inputSchema.properties).sort(), ["command", "machine", "timeout_sec", "workdir"]);
+  assert.deepEqual(Object.keys(tool("exec").inputSchema.properties).sort(), ["background", "command", "log_name", "machine", "timeout_sec", "workdir"]);
   // the model is told the shared-machine rules where it decides
   assert.match(tool("create").description, /reused: true/);
   assert.match(tool("create").description, /\/work\/s-[0-9a-f]{6} \(this session's own folder/);
@@ -226,6 +229,9 @@ test("create forwards force_new/type, exec forwards workdir, resize keeps the ol
   const e = await s.tool("exec", { machine: name, command: "pnpm test", workdir: "lead" });
   assert.ok(!e.isError, e.data);
   assert.deepEqual(requests.at(-1).body, { command: "pnpm test", workdir: "lead" });
+  const bg = await s.tool("exec", { machine: name, command: "pnpm dev", workdir: "lead", background: true, log_name: "dev" });
+  assert.ok(!bg.isError, bg.data);
+  assert.deepEqual(requests.at(-1).body, { command: "pnpm dev", workdir: "lead", background: true, log_name: "dev" });
   const rz = await s.tool("resize", { machine: name, type: "cx53", reason: "at limit" });
   assert.ok(!rz.isError, rz.data);
   assert.deepEqual(rz.data.retiring, [name]);
@@ -519,3 +525,27 @@ async function callIn(home, env, name, args, expectError = false) {
   assert.equal(!!r.isError, expectError, r.content[0].text);
   return expectError ? r.content[0].text : JSON.parse(r.content[0].text);
 }
+
+test("1.15: a booting machine is shown as such in list, with a 'do not create another' notice", async () => {
+  const s = startShim();
+  try {
+    const before = [...machines.keys()];
+    for (const n of before) machines.delete(n);
+    const m = machine("hc-test-boot", "10.0.9.1");
+    machines.set(m.name, m);
+    booting.add(m.name);
+    const l = await s.tool("list", {});
+    assert.ok(!l.isError, l.data);
+    assert.equal(l.data.active, null);
+    assert.deepEqual(l.data.booting, ["hc-test-boot"]);
+    assert.match(l.data.bootingNotice, /call create \(it waits for it/);
+    const bm = l.data.machines[0];
+    assert.equal(bm.state, "booting");
+    assert.match(bm.notice, /^BOOTING for 42 s .*Do NOT create another machine/);
+    assert.equal(bm.privateKey, undefined);
+  } finally {
+    booting.clear();
+    machines.delete("hc-test-boot");
+    await s.close();
+  }
+});

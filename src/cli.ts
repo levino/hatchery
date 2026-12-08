@@ -447,9 +447,9 @@ computeCmd
       const left = Date.parse(r.expiresAt) - Date.now();
       const expires = !r.expiresAt ? "" : left > 0 ? `expires in ${age(new Date(Date.now() - left).toISOString())}` : "expired";
       console.log(
-        `  ${r.state.padEnd(9)} ${r.name.padEnd(22)} ${r.drone} agent=${r.agent} ${r.type} ` +
+        `  ${r.state.padEnd(9)} ${r.name.padEnd(22)} ${r.drone} agent=${r.agent} ${r.type}${r.location ? `@${r.location}` : ""} ` +
           `age ${age(r.createdAt)} ${r.costEur.toFixed(2)} EUR ${expires}` +
-          `${r.ready ? "" : " (not ready)"}${r.retiring ? " retiring" : ""}` +
+          `${r.ready ? "" : r.state === "live" && !r.retiring ? " (booting)" : " (not ready)"}${r.retiring ? " retiring" : ""}` +
           `${r.state === "live" && r.idleMinutes !== undefined ? ` idle ${r.idleMinutes}m` : ""}` +
           `${typeof r.load5 === "number" ? ` load5 ${r.load5}` : ""}${r.tailnetHost && r.state === "live" ? ` tailnet ${r.tailnetHost}` : ""}` +
           `${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
