@@ -1,0 +1,330 @@
+import { test, after, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { HetznerProvider, labelValue, labelSelector } from "./hetzner.ts";
+
+const TOKEN = "secret-token-abc123";
+
+interface Seen {
+  method: string;
+  url: string;
+  auth: string | undefined;
+  body: string;
+}
+
+type Handler = (req: Seen) => { status: number; body?: unknown };
+
+let handler: Handler = () => ({ status: 500 });
+let seen: Seen[] = [];
+
+const server = http.createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    const s: Seen = { method: req.method ?? "", url: req.url ?? "", auth: req.headers.authorization, body };
+    seen.push(s);
+    if (s.auth !== `Bearer ${TOKEN}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "unauthorized", message: "bad token" } }));
+      return;
+    }
+    const out = handler(s);
+    res.writeHead(out.status, { "Content-Type": "application/json" });
+    res.end(out.body === undefined ? "" : JSON.stringify(out.body));
+  });
+});
+await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+after(() => server.close());
+
+beforeEach(() => {
+  seen = [];
+});
+
+function provider(token = TOKEN): HetznerProvider {
+  return new HetznerProvider({ token, location: "nbg1", baseUrl, retryDelayMs: 1 });
+}
+
+function serverType(name: string, opts: Partial<Record<string, unknown>> = {}) {
+  return {
+    name,
+    cores: 4,
+    memory: 16,
+    disk: 160,
+    cpu_type: "dedicated",
+    architecture: "x86",
+    deprecated: false,
+    deprecation: null,
+    prices: [
+      { location: "fsn1", price_hourly: { net: "0.01", gross: "0.0119" } },
+      { location: "nbg1", price_hourly: { net: "0.03", gross: "0.0357" } },
+    ],
+    locations: [
+      { name: "fsn1", deprecation: null },
+      { name: "nbg1", deprecation: null },
+    ],
+    ...opts,
+  };
+}
+
+test("offers: paginates, maps, filters and sorts by price", async () => {
+  handler = (req) => {
+    const u = new URL(req.url, "http://x");
+    assert.equal(u.pathname, "/v1/server_types");
+    assert.equal(u.searchParams.get("per_page"), "50");
+    if (u.searchParams.get("page") === "1") {
+      return {
+        status: 200,
+        body: {
+          server_types: [
+            serverType("ccx23"),
+            serverType("old", { deprecated: true }),
+            serverType("old2", { deprecation: { announced: "2024-01-01" } }),
+          ],
+          meta: { pagination: { page: 1, next_page: 2 } },
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        server_types: [
+          serverType("cax11", {
+            cores: 2,
+            memory: 4,
+            disk: 40,
+            cpu_type: "shared",
+            architecture: "arm",
+            prices: [{ location: "nbg1", price_hourly: { net: "0.005", gross: "0.0060" } }],
+            locations: [{ name: "nbg1", deprecation: null }],
+          }),
+          serverType("fsn-only", { prices: [{ location: "fsn1", price_hourly: { net: "1", gross: "1" } }] }),
+          // Priced for nbg1 but deprecated there (Hetzner answers 422 on create).
+          serverType("cpx11", {
+            locations: [
+              { name: "fsn1", deprecation: null },
+              { name: "nbg1", deprecation: { announced: "2025-01-01", unavailable_after: "2025-04-01" } },
+            ],
+          }),
+          // Priced for nbg1 but no location entry for it.
+          serverType("noloc", { locations: [{ name: "fsn1", deprecation: null }] }),
+          // Disk too small for the docker-ce image.
+          serverType("cpx02", { disk: 20 }),
+        ],
+        meta: { pagination: { page: 2, next_page: null } },
+      },
+    };
+  };
+  const offers = await provider().offers();
+  assert.equal(seen.length, 2);
+  assert.deepEqual(offers, [
+    { type: "cax11", cores: 2, ramGb: 4, diskGb: 40, eurPerHour: 0.006, arch: "arm", cpuType: "shared" },
+    { type: "ccx23", cores: 4, ramGb: 16, diskGb: 160, eurPerHour: 0.0357, arch: "x86", cpuType: "dedicated" },
+  ]);
+});
+
+test("offers: minDiskGb is configurable; types without a locations array fall back to prices", async () => {
+  handler = () => ({
+    status: 200,
+    body: {
+      server_types: [serverType("small", { disk: 20 }), serverType("legacy", { locations: undefined })],
+      meta: { pagination: { page: 1, next_page: null } },
+    },
+  });
+  const p = new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, minDiskGb: 10 });
+  assert.deepEqual((await p.offers()).map((o) => o.type).sort(), ["legacy", "small"]);
+});
+
+test("create: posts the expected body and returns id + ipv4", async () => {
+  handler = (req) => {
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/servers");
+    assert.deepEqual(JSON.parse(req.body), {
+      name: "hc-x-1",
+      server_type: "cx22",
+      image: "docker-ce",
+      location: "nbg1",
+      user_data: "#cloud-config\n",
+      labels: { "hatchery.managed": "true" },
+      start_after_create: true,
+      public_net: { enable_ipv4: true, enable_ipv6: true },
+    });
+    return {
+      status: 201,
+      body: { server: { id: 42, public_net: { ipv4: { ip: "1.2.3.4" }, ipv6: { ip: "2001:db8::/64" } } } },
+    };
+  };
+  const r = await provider().create({
+    name: "hc-x-1",
+    type: "cx22",
+    image: "docker-ce",
+    userData: "#cloud-config\n",
+    labels: { "hatchery.managed": "true" },
+  });
+  assert.deepEqual(r, { id: "42", ip: "1.2.3.4" });
+});
+
+test("create: falls back to ::1 of the IPv6 network", async () => {
+  handler = () => ({
+    status: 201,
+    body: { server: { id: 7, public_net: { ipv4: null, ipv6: { ip: "2001:db8:1::/64" } } } },
+  });
+  const r = await provider().create({ name: "n", type: "t", image: "i", userData: "", labels: {} });
+  assert.deepEqual(r, { id: "7", ip: "2001:db8:1::1" });
+});
+
+test("destroy: DELETE, and 404 resolves", async () => {
+  handler = () => ({ status: 200, body: { action: {} } });
+  await provider().destroy("42");
+  assert.equal(seen[0].method, "DELETE");
+  assert.equal(seen[0].url, "/v1/servers/42");
+
+  handler = () => ({ status: 404, body: { error: { code: "not_found", message: "server not found" } } });
+  await provider().destroy("43");
+});
+
+test("destroy: other errors reject", async () => {
+  handler = () => ({ status: 403, body: { error: { code: "forbidden", message: "nope" } } });
+  await assert.rejects(provider().destroy("1"), /HTTP 403/);
+});
+
+test("list: encodes the label selector, paginates and maps", async () => {
+  handler = (req) => {
+    const u = new URL(req.url, "http://x");
+    assert.ok(req.url.includes("label_selector=hatchery.managed%3D%3Dtrue%2Chatchery.host%3D%3Dlevin-dev"));
+    assert.equal(u.searchParams.get("label_selector"), "hatchery.managed==true,hatchery.host==levin-dev");
+    const page = u.searchParams.get("page");
+    const mk = (id: number) => ({
+      id,
+      name: `hc-${id}`,
+      status: "running",
+      created: "2026-12-01T10:00:00+00:00",
+      labels: { "hatchery.managed": "true" },
+      server_type: { name: "cx22" },
+      public_net: { ipv4: { ip: `10.0.0.${id}` }, ipv6: null },
+    });
+    return page === "1"
+      ? { status: 200, body: { servers: [mk(1)], meta: { pagination: { next_page: 2 } } } }
+      : { status: 200, body: { servers: [mk(2)], meta: { pagination: { next_page: null } } } };
+  };
+  const ms = await provider().list({ "hatchery.managed": "true", "hatchery.host": "levin-dev" });
+  assert.equal(seen.length, 2);
+  assert.equal(ms.length, 2);
+  assert.deepEqual(ms[1], {
+    id: "2",
+    name: "hc-2",
+    ip: "10.0.0.2",
+    status: "running",
+    type: "cx22",
+    createdAt: new Date("2026-12-01T10:00:00Z"),
+    labels: { "hatchery.managed": "true" },
+  });
+});
+
+test("retries 429 and 5xx, then succeeds", async () => {
+  let n = 0;
+  handler = () => {
+    n++;
+    if (n === 1) return { status: 429, body: { error: { code: "rate_limit_exceeded", message: "slow" } } };
+    if (n === 2) return { status: 503, body: {} };
+    return { status: 200, body: { servers: [], meta: { pagination: { next_page: null } } } };
+  };
+  assert.deepEqual(await provider().list({}), []);
+  assert.equal(n, 3);
+});
+
+test("gives up after 3 retries", async () => {
+  handler = () => ({ status: 500, body: { error: { code: "server_error", message: "boom" } } });
+  await assert.rejects(provider().destroy("1"), /HTTP 500 \(server_error: boom\)/);
+  assert.equal(seen.length, 4);
+});
+
+test("error message has method, path, status, code, message and no token", async () => {
+  handler = () => ({
+    status: 422,
+    body: { error: { code: "invalid_input", message: `bad server_type (token ${TOKEN})` } },
+  });
+  await assert.rejects(
+    provider().create({ name: "n", type: "x", image: "i", userData: "", labels: {} }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /^Hetzner POST \/servers -> HTTP 422 \(invalid_input: bad server_type/);
+      assert.ok(!err.message.includes(TOKEN));
+      return true;
+    },
+  );
+});
+
+test("wrong token yields 401 without leaking it", async () => {
+  await assert.rejects(provider("wrong-token-xyz").offers(), (err: unknown) => {
+    assert.ok(err instanceof Error);
+    assert.match(err.message, /GET \/server_types -> HTTP 401 \(unauthorized/);
+    assert.ok(!err.message.includes("wrong-token-xyz"));
+    return true;
+  });
+});
+
+const VALID = /^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$/;
+
+test("labelValue: keeps valid values unchanged", () => {
+  assert.equal(labelValue("hatchery-levino-hatchery"), "hatchery-levino-hatchery");
+  assert.equal(labelValue("1765000000"), "1765000000");
+  assert.equal(labelValue("a.b_c-d"), "a.b_c-d");
+  assert.equal(labelValue(""), "");
+});
+
+test("labelValue: replaces invalid characters and trims non-alnum edges", () => {
+  assert.equal(labelValue("hatchery-foo/bar baz"), "hatchery-foo-bar-baz");
+  assert.equal(labelValue("--x--"), "x");
+  assert.equal(labelValue("_.äö."), "");
+  assert.equal(labelValue("Agent Ü1!"), "Agent--1");
+  for (const v of ["--x--", "Agent Ü1!", ".a.", "a/"]) assert.match(labelValue(v), VALID);
+});
+
+test("labelValue: long values get a prefix + stable hash, distinct inputs stay distinct", () => {
+  const base = "hatchery-forgejo-familie-levinkeller-de-some-org-a-really-long-repository-name";
+  const a = labelValue(base + "-one");
+  const b = labelValue(base + "-two");
+  assert.ok(a.length <= 63 && b.length <= 63);
+  assert.match(a, VALID);
+  assert.match(b, VALID);
+  assert.notEqual(a, b);
+  assert.equal(a, labelValue(base + "-one"));
+  assert.ok(a.startsWith("hatchery-forgejo-familie"));
+  // Exactly 63 stays, 64 is shortened.
+  assert.equal(labelValue("a".repeat(63)), "a".repeat(63));
+  assert.equal(labelValue("a".repeat(64)).length, 63);
+  // Prefix ending in a separator is trimmed so the value stays valid.
+  assert.match(labelValue("a".repeat(53) + "-" + "b".repeat(20)), VALID);
+});
+
+test("labelSelector", () => {
+  assert.equal(labelSelector({}), "");
+  assert.equal(labelSelector({ a: "1", "b.c": "x" }), "a==1,b.c==x");
+});
+
+test("POST /servers is retried on 429 but never on 5xx (server may already exist)", async () => {
+  const spec = { name: "hc-x", type: "cx22", image: "docker-ce", userData: "", labels: {} };
+  handler = () => ({ status: 502, body: { error: { code: "server_error", message: "gateway" } } });
+  await assert.rejects(provider().create(spec), /HTTP 502/);
+  assert.equal(seen.length, 1);
+
+  seen = [];
+  let n = 0;
+  handler = () => {
+    n++;
+    if (n === 1) return { status: 429, body: { error: { code: "rate_limit_exceeded", message: "slow" } } };
+    return {
+      status: 201,
+      body: {
+        server: {
+          id: 7, name: "hc-x", status: "initializing", created: "2026-12-01T10:00:00Z", labels: {},
+          server_type: { name: "cx22" }, public_net: { ipv4: { ip: "1.2.3.4" }, ipv6: null },
+        },
+      },
+    };
+  };
+  assert.deepEqual(await provider().create(spec), { id: "7", ip: "1.2.3.4" });
+  assert.equal(seen.length, 2);
+});

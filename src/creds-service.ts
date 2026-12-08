@@ -10,6 +10,12 @@ import { TokenProvider } from "./creds/token.ts";
 import { SocketManager } from "./creds/server.ts";
 import { ProxyManager } from "./creds/proxy.ts";
 import { msg } from "./zerg.ts";
+import { loadComputeConfig } from "./compute/config.ts";
+import { buildComputeService } from "./compute/build.ts";
+import { ComputeSocketManager } from "./compute/socket.ts";
+import { reap, type ReapReport } from "./compute/reaper.ts";
+import { computeAdmin, handleComputeManagement } from "./compute/management.ts";
+import { RequestError } from "./compute/types.ts";
 
 const config = loadConfig();
 
@@ -19,6 +25,53 @@ const tp = new TokenProvider(config);
 const sm = new SocketManager(config.socketDir, tp);
 const pm = new ProxyManager(config.socketDir);
 const docker = new Docker();
+
+// --- hatchery-compute (optional, docs/compute.mdx) ---
+const computeCfg = loadComputeConfig(config.compute, process.env);
+const compute = computeCfg?.enabled
+  ? buildComputeService({
+      cfg: computeCfg,
+      socketDir: config.socketDir,
+      runningDrones: async () => (await listDrones(docker)).filter((d) => d.state === "running").map((d) => d.name),
+    })
+  : null;
+const cm = compute ? new ComputeSocketManager(config.socketDir, compute) : null;
+if (computeCfg && !computeCfg.enabled) console.log(msg.computeDisabled);
+if (compute) {
+  console.log(`Compute enabled: host ${computeCfg!.hostId}, ${computeCfg!.location}`);
+}
+
+let reaping = false;
+/** One reap at a time, whether from the timer or from `hatchery compute reap`. */
+async function reapLocked(opts: { dryRun?: boolean } = {}): Promise<ReapReport> {
+  if (!compute) throw new Error("compute is not enabled");
+  if (reaping) throw new RequestError("a reap is already running; try again in a minute", 409);
+  reaping = true;
+  try {
+    return await reap(compute.deps, opts);
+  } finally {
+    reaping = false;
+  }
+}
+async function reapOnce() {
+  if (!compute || reaping) return;
+  try {
+    const report = await reapLocked();
+    for (const a of report.actions) {
+      if (a.error) console.error(`Reaper: ${a.name} (${a.rule}) not deleted: ${a.error}`);
+    }
+  } catch (err) {
+    console.error(msg.reaperFailed, err instanceof Error ? err.message : String(err));
+  }
+}
+const admin = compute ? computeAdmin(compute, reapLocked) : null;
+function scheduleReaper(delayMs: number) {
+  if (!compute) return;
+  setTimeout(async () => {
+    await reapOnce();
+    scheduleReaper(computeCfg!.reapIntervalSec * 1000);
+  }, delayMs).unref();
+}
 
 /** The proxy socket is only half the Forgejo path — the drone needs its
  *  socat bridge too, and that one does not survive a host reboot on its own.
@@ -39,6 +92,7 @@ async function recover() {
   const drones = await listDrones(docker);
   for (const d of drones) {
     if (d.state === "running" && d.repo) {
+      cm?.createSocket(d.name);
       const info = readRepoInfo(config.socketDir, d.name);
       if (info && info.provider === "forgejo" && info.host) {
         const forgejoHost = config.forgejo[info.host];
@@ -78,6 +132,7 @@ async function watchEvents() {
 
     if (event.Action === "start") {
       const repo = event.Actor.Attributes[LABEL_REPO];
+      cm?.createSocket(droneName);
       const info = readRepoInfo(config.socketDir, droneName);
 
       if (info && info.provider === "forgejo" && info.host) {
@@ -97,6 +152,7 @@ async function watchEvents() {
     } else if (event.Action === "stop" || event.Action === "die") {
       sm.removeSocket(droneName);
       pm.removeProxy(droneName);
+      cm?.removeSocket(droneName);
     }
   });
 
@@ -113,12 +169,16 @@ function parseRepos(repo: string): string[] {
     .filter(Boolean);
 }
 
-// Management socket for runtime repo updates from CLI
+// Management socket for the host CLI: runtime repo updates (/update) and
+// compute administration (/compute/..., see src/compute/management.ts).
+// Host-only: it lives in the socket dir root, never inside a drone's
+// bind-mounted <drone>/ subdirectory.
 function startManagementSocket() {
   const socketPath = join(config.socketDir, "_management.sock");
   try { unlinkSync(socketPath); } catch {}
 
   const server = createServer(async (req, res) => {
+    if (await handleComputeManagement(admin, req, res)) return;
     if (req.method === "POST" && req.url === "/update") {
       let body = "";
       req.on("data", (chunk: Buffer) => { body += chunk.toString(); });
@@ -188,12 +248,14 @@ process.on("SIGINT", () => {
   console.log("Shutting down...");
   sm.shutdown();
   pm.shutdown();
+  cm?.shutdown();
   mgmtServer?.close();
   process.exit(0);
 });
 process.on("SIGTERM", () => {
   sm.shutdown();
   pm.shutdown();
+  cm?.shutdown();
   mgmtServer?.close();
   process.exit(0);
 });
@@ -201,3 +263,4 @@ process.on("SIGTERM", () => {
 await recover();
 mgmtServer = startManagementSocket();
 await watchEvents();
+scheduleReaper(30_000);

@@ -50,6 +50,20 @@ export const msg = {
   proxyRemoved: "Nydus worm collapsed.",
   gcNothing: "No creep left to reclaim. The hive is clean.",
   gcComplete: "Creep reclaimed. The hive breathes again.",
+  computeSocketCreated: "Spire online.",
+  computeSocketRemoved: "Spire offline.",
+  workerHatched: "Worker hatched.",
+  workerReady: "Worker morphed. Ready for orders.",
+  workerReabsorbed: "Worker reabsorbed.",
+  workerBootFailed: "Worker failed to morph. Cocoon discarded.",
+  workerRescued: "Genetic material preserved.",
+  workerVanished: "Worker lost in the void. Ledger amended.",
+  workerForeign: "Unknown organism purged.",
+  workerResized: "Worker evolved into a larger strain.",
+  reaperClean: "No stray workers. The swarm is in order.",
+  reaperFailed: "Reaper stumbled. The swarm will try again.",
+  computeDisabled:
+    "Compute is not enabled: add a \"compute\" block to config.json and HATCHERY_HETZNER_TOKEN to .env.",
 };
 
 export function status(name: string, state: string): string {

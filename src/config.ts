@@ -22,6 +22,8 @@ export interface Config {
   socketDir: string;
   dotfilesRepo: string;
   forgejo: Record<string, ForgejoHost>; // hostname -> config
+  /** Raw "compute" block of config.json, validated by loadComputeConfig() (src/compute/config.ts). */
+  compute?: unknown;
 }
 
 function requireEnv(name: string): string {
@@ -48,6 +50,7 @@ export function loadConfig(): Config {
 
   const installations: Record<string, string> = {};
   const forgejo: Record<string, ForgejoHost> = {};
+  let compute: unknown;
 
   if (existsSync("config.json")) {
     const raw = JSON.parse(readFileSync("config.json", "utf-8"));
@@ -57,6 +60,7 @@ export function loadConfig(): Config {
         forgejo[host] = cfg as ForgejoHost;
       }
     }
+    compute = raw.compute;
   }
 
   const hasGitHub = Object.keys(installations).length > 0;
@@ -75,6 +79,7 @@ export function loadConfig(): Config {
     socketDir: process.env.HATCHERY_SOCKET_DIR || join(homedir(), ".hatchery", "sockets"),
     dotfilesRepo: process.env.HATCHERY_DOTFILES_REPO || "",
     forgejo,
+    compute,
   };
 }
 

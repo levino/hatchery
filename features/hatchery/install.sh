@@ -302,6 +302,15 @@ echo "It is gone when the drone stops; run connect-claude again after unburrow."
 CONNECT
 chmod +x /usr/local/bin/connect-claude
 
+# --- hatchery-compute MCP ---
+# Stdio MCP server that rents disposable worker machines through the per-drone
+# compute.sock (docs/compute.mdx), plus the skill that tells the agent when and
+# how. Registered with Claude Code in post-start, and only when the host has
+# compute enabled (i.e. the socket exists).
+install -m 755 "$(dirname "$0")/hatchery-compute-mcp.mjs" /usr/local/bin/hatchery-compute-mcp
+install -d -m 755 /usr/local/share/hatchery/skills/hatchery-compute
+install -m 644 "$(dirname "$0")/skills/hatchery-compute/SKILL.md" /usr/local/share/hatchery/skills/hatchery-compute/SKILL.md
+
 # --- SSHD: disable password authentication ---
 echo "PasswordAuthentication no" >> /etc/ssh/sshd_config
 echo "KbdInteractiveAuthentication no" >> /etc/ssh/sshd_config
@@ -383,8 +392,32 @@ do not work around it.
 This drone talks to the model with an inference-only token (`CLAUDE_CODE_OAUTH_TOKEN`, set up with
 `connect-claude`). NEVER run `/login` or ask the user to approve a Claude login link — that would
 give the drone the user's whole account. If the token is missing, tell the user to run `connect-claude`.
+
+## hatchery-compute
+
+If the host enabled it, the `hatchery-compute` MCP tools (`host_status`, `offers`, `create`, `list`,
+`exec`, `destroy`, `resize`) rent disposable worker machines for builds, test suites and
+`docker compose` stacks, so heavy work doesn't load the shared host. Code goes over SSH only
+(`git push <sshAlias>:/work HEAD:main`, `git fetch` back). Follow the `hatchery-compute`
+skill: smallest machine that fits, concrete `reason`, `destroy` as soon as you are done, and on a
+limit refusal (HTTP 403) stop and ask — never work around it or copy credentials onto a machine.
 CLAUDEMD
   chown -R 1000:1000 "$CLAUDE_DIR" 2>/dev/null || true
+fi
+
+# hatchery-compute: register the MCP server (user scope) and install the skill,
+# only if the host enabled compute for this drone. Idempotent; never fatal.
+if [ -e /var/run/hatchery-sockets/compute.sock ]; then
+  export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-/workspaces/worktrees/.claude}"
+  if command -v claude >/dev/null 2>&1; then
+    claude mcp get hatchery-compute >/dev/null 2>&1 \
+      || claude mcp add --scope user hatchery-compute -- /usr/local/bin/hatchery-compute-mcp >/dev/null 2>&1 \
+      || echo "WARNING: could not register the hatchery-compute MCP server"
+  fi
+  # The skill is ours: overwrite, so feature updates reach existing drones.
+  mkdir -p "$CLAUDE_CONFIG_DIR/skills/hatchery-compute" \
+    && cp /usr/local/share/hatchery/skills/hatchery-compute/SKILL.md "$CLAUDE_CONFIG_DIR/skills/hatchery-compute/SKILL.md" \
+    || echo "WARNING: could not install the hatchery-compute skill"
 fi
 
 # Ensure a fallback DNS is present so tailscale up can resolve the Headscale hostname

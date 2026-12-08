@@ -2,7 +2,6 @@
 
 import { existsSync } from "node:fs";
 import { resolve, basename, join } from "node:path";
-import { request } from "node:http";
 import { Command } from "commander";
 import { loadConfig } from "./config.ts";
 import {
@@ -29,6 +28,9 @@ import {
   readClaudeAuthMode,
   writeClaudeAuthMode,
 } from "./claude-auth.ts";
+import { managementCall } from "./management-client.ts";
+import type { AdminRow, ComputeService } from "./compute/service.ts";
+import type { ReapReport } from "./compute/reaper.ts";
 
 /** Resolve a CLI argument to the drone name, handling local paths, org/repo, and host/org/repo. */
 function resolveDroneName(repo: string): string {
@@ -308,27 +310,14 @@ program
 
 // --- repo subcommands for multi-repo access ---
 
-/** Send a POST to the creds-service management socket. */
-function managementRequest(
+/** Update a drone's repo scope via the creds-service management socket. */
+async function managementRequest(
   socketDir: string,
   drone: string,
   list: string[],
   target: "repos" | "github" = "repos",
 ): Promise<void> {
-  const socketPath = join(socketDir, "_management.sock");
-  const body = JSON.stringify(target === "github" ? { drone, github: list } : { drone, repos: list });
-  return new Promise((resolve, reject) => {
-    const req = request({ socketPath, path: "/update", method: "POST" }, (res) => {
-      let data = "";
-      res.on("data", (chunk: Buffer) => { data += chunk.toString(); });
-      res.on("end", () => {
-        if (res.statusCode === 200) resolve();
-        else reject(new HatcheryError(`Management request failed: ${data}`));
-      });
-    });
-    req.on("error", (err) => reject(new HatcheryError(`Cannot reach creds-service: ${err.message}`)));
-    req.end(body);
-  });
+  await managementCall(socketDir, "POST", "/update", target === "github" ? { drone, github: list } : { drone, repos: list });
 }
 
 const repoCmd = program
@@ -414,6 +403,88 @@ repoCmd
     }
     await managementRequest(config.socketDir, name, next, target);
     console.log(msg.repoDisconnected);
+  });
+
+// --- compute: disposable worker machines (docs/compute.mdx) ---
+//
+// Thin client: the ledger and keys under <socketDir>/_compute belong to the
+// creds container (root, 0700), so every command goes through the
+// creds-service management socket (src/compute/management.ts).
+
+function computeCall<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+  // reap rescues /work over SSH before deleting: allow it to take a while.
+  return managementCall<T>(loadConfig().socketDir, method, path, body, { timeoutMs: 30 * 60_000 });
+}
+
+function age(fromIso: string): string {
+  const min = Math.max(0, Math.round((Date.now() - Date.parse(fromIso)) / 60_000));
+  return min < 60 ? `${min}m` : `${Math.floor(min / 60)}h${String(min % 60).padStart(2, "0")}m`;
+}
+
+const computeCmd = program.command("compute").description("Disposable worker machines for drones (hatchery-compute)");
+
+computeCmd
+  .command("list")
+  .option("--all", "include destroyed machines still in the ledger")
+  .description("List worker machines (ledger + provider)")
+  .action(async (opts: { all?: boolean }) => {
+    const { machines: rows } = await computeCall<{ machines: AdminRow[] }>(
+      "GET",
+      `/compute/machines${opts.all ? "?all=1" : ""}`,
+    );
+    if (rows.length === 0) {
+      console.log("No worker machines.");
+      return;
+    }
+    for (const r of rows) {
+      const left = Date.parse(r.expiresAt) - Date.now();
+      const expires = !r.expiresAt ? "" : left > 0 ? `expires in ${age(new Date(Date.now() - left).toISOString())}` : "expired";
+      console.log(
+        `  ${r.state.padEnd(9)} ${r.name.padEnd(22)} ${r.drone} agent=${r.agent} ${r.type} ` +
+          `age ${age(r.createdAt)} ${r.costEur.toFixed(2)} EUR ${expires}` +
+          `${r.ready ? "" : " (not ready)"}${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
+      );
+    }
+  });
+
+computeCmd
+  .command("status")
+  .description("Budget spent/left today and limits")
+  .action(async () => {
+    const s = await computeCall<ReturnType<ComputeService["status"]>>("GET", "/compute/status");
+    console.log(`  Host id:   ${s.hostId} (${s.location}, image ${s.image})`);
+    console.log(`  Today:     ${s.spentTodayEur.toFixed(2)} EUR spent, ${s.budgetLeftEur.toFixed(2)} EUR left of ${s.dailyBudgetEur.toFixed(2)}`);
+    console.log(`  Machines:  ${s.liveMachines} live`);
+    console.log(
+      `  Limits:    maxMachines ${s.limits.maxMachines}, perDrone ${s.limits.maxMachinesPerDrone}, ` +
+        `maxCores ${s.limits.maxCores}, maxHours ${s.limits.maxHours}, defaultHours ${s.limits.defaultHours}`,
+    );
+  });
+
+computeCmd
+  .command("reap")
+  .option("--dry-run", "only show what would be deleted")
+  .description("Run the cleanup once (rescue, then delete stray machines)")
+  .action(async (opts: { dryRun?: boolean }) => {
+    const report = await computeCall<ReapReport>("POST", "/compute/reap", { dryRun: !!opts.dryRun });
+    if (report.actions.length === 0) {
+      console.log(msg.reaperClean);
+      return;
+    }
+    for (const a of report.actions) {
+      const mark = a.error ? "FAILED" : a.done ? "done" : "would";
+      console.log(`  [${mark}] ${a.rule.padEnd(12)} ${a.name} ${a.drone} — ${a.detail}${a.error ? `: ${a.error}` : ""}`);
+      for (const r of a.rescued) console.log(`           rescued: ${r}`);
+    }
+  });
+
+computeCmd
+  .command("destroy")
+  .argument("<name>", "machine name (or provider id)")
+  .description("Delete a worker machine now")
+  .action(async (name: string) => {
+    const r = await computeCall<{ ok: true; costEur: number }>("DELETE", `/compute/machines/${encodeURIComponent(name)}`);
+    console.log(`${msg.workerReabsorbed} ${name} (${r.costEur.toFixed(2)} EUR)`);
   });
 
 program.parseAsync().catch((err) => {
