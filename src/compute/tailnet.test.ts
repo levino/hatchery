@@ -46,8 +46,10 @@ async function fakeHeadscale() {
 
 test("config: defaults, disabled without API key, validation", () => {
   assert.equal(loadTailnetConfig(undefined, {}), null);
-  const c = loadTailnetConfig({ headscaleUrl: "https://hs.example.org/", user: "hatchery", admins: ["levin@"] }, { HATCHERY_HEADSCALE_API_KEY: API_KEY })!;
+  const c = loadTailnetConfig({ enabled: true, headscaleUrl: "https://hs.example.org/", user: "hatchery", admins: ["levin@"] }, { HATCHERY_HEADSCALE_API_KEY: API_KEY })!;
   assert.equal(c.enabled, true);
+  // off unless enabled: true (machines are reached through `forward` by default)
+  assert.equal(loadTailnetConfig({ headscaleUrl: "https://hs" }, { HATCHERY_HEADSCALE_API_KEY: API_KEY })!.enabled, false);
   assert.equal(c.headscaleUrl, "https://hs.example.org");
   assert.equal(c.tagPrefix, "tag:hc-");
   assert.equal(c.envTagPrefix, "tag:hatchery-env-");

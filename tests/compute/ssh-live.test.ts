@@ -4,18 +4,21 @@
  *   HATCHERY_LIVE_SSH_HOST  hostname/IP of a Debian container running sshd as root,
  *                           git installed, the key's .pub in /root/.ssh/authorized_keys
  *   HATCHERY_LIVE_SSH_KEY   path to the private key
- * See tests/compute/run-ssh-live.sh for a throwaway setup.
+ * See tests/compute/run-ssh-live.sh for a throwaway setup (python3 there serves
+ * the port-forward test).
  */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createServer, get as httpGet } from "node:http";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
 import { dockerHostUrl, gitSshCommand, sshDownload, sshExec, waitReady } from "../../src/compute/ssh.ts";
 import { rescueScript, SAMPLE_SCRIPT, WORKDIR_HELPER, workdirHelperScript, workerUserData } from "../../src/compute/cloudinit.ts";
 import { parseSample } from "../../src/compute/load.ts";
+import { forwardFiles } from "../../src/compute/forward.ts";
 
 const live = process.env.HATCHERY_LIVE_SSH === "1";
 const host = process.env.HATCHERY_LIVE_SSH_HOST ?? "";
@@ -62,6 +65,11 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
     // write_files part of cloud-init: the workdir helper
     const w = await sshExec({ ...base, command: `cat > ${WORKDIR_HELPER} && chmod 755 ${WORKDIR_HELPER}`, stdin: workdirHelperScript() });
     assert.equal(w.exitCode, 0, w.stderr);
+    // ... and the credential-forwarding files (part of the ready check since v2)
+    for (const f of forwardFiles()) {
+      const r = await sshExec({ ...base, command: `mkdir -p "$(dirname '${f.path}')" && cat > '${f.path}' && chmod ${f.permissions} '${f.path}'`, stdin: f.content });
+      assert.equal(r.exitCode, 0, `${f.path}: ${r.stderr}`);
+    }
     const ud = workerUserData({ publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGq7s0p4 x", hostId: "live" });
     const runcmd = ud
       .split("\n")
@@ -82,6 +90,129 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
     assert.equal(r.stdout, "/work/tester-1\n/work/tester-1\nupdateInstead\n", r.stderr);
     for (const bad of ["../x", ".git", "a/b"]) {
       assert.equal((await sshExec({ ...base, command: `hatchery-workdir '${bad}'` })).exitCode, 2, bad);
+    }
+  });
+
+  test("hatchery-workdir: each folder its own port range and compose project, safe when called concurrently", async () => {
+    const env = async (n: string) => {
+      const r = await sshExec({ ...base, command: `cd /work/${n} && . ./.hatchery-env && echo "$PORT_BASE $PORT_MAX $COMPOSE_PROJECT_NAME"` });
+      assert.equal(r.exitCode, 0, r.stderr);
+      const [b, m, p] = r.stdout.trim().split(" ");
+      return { base: Number(b), max: Number(m), project: p };
+    };
+    assert.equal((await sshExec({ ...base, command: "hatchery-workdir orch-a && hatchery-workdir Orch.B" })).exitCode, 0);
+    const a = await env("orch-a");
+    const b = await env("Orch.B");
+    assert.notEqual(a.base, b.base);
+    for (const x of [a, b]) {
+      assert.equal(x.max, x.base + 99);
+      assert.ok(x.base >= 20000 && (x.base - 20000) % 100 === 0, String(x.base));
+    }
+    assert.equal(a.project, "orch-a");
+    assert.equal(b.project, "orch-b");
+    assert.deepEqual(await env("orch-a"), a, "stable on a second call");
+    // 10 folders, each requested twice at the same time
+    const c = await sshExec({
+      ...base,
+      command: "for i in 1 2 3 4 5 6 7 8 9 10; do hatchery-workdir c$i >/dev/null & hatchery-workdir c$i >/dev/null & done; wait; cat /work/.hatchery-ports",
+    });
+    assert.equal(c.exitCode, 0, c.stderr);
+    const rows = c.stdout.trim().split("\n").map((l) => l.split(" "));
+    assert.equal(new Set(rows.map((r) => r[0])).size, rows.length, c.stdout);
+    assert.equal(new Set(rows.map((r) => r[1])).size, rows.length, c.stdout);
+    assert.equal(rows.filter((r) => /^c\d+$/.test(r[0])).length, 10, c.stdout);
+    const g = await sshExec({ ...base, command: "git -C /work/orch-a status --porcelain" });
+    assert.equal(g.stdout, "", ".hatchery-env is git-excluded");
+  });
+
+  test("forward: a service on the machine is reachable at 0.0.0.0:<port> in the drone; restarts; stop", async () => {
+    const shim = join(process.cwd(), "features/hatchery/hatchery-compute-mcp.mjs");
+    const dir = mkdtempSync(join(tmpdir(), "hc-fwd-"));
+    const sock = join(dir, "compute.sock");
+    const name = "hc-live-fwd";
+    const machine = { name, type: "cx43", ip: host, sshUser: "root", privateKey: readFileSync(keyPath, "utf8"), active: true, retiring: false };
+    const api = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(req.url === "/machines" ? { machines: [machine] } : { ok: true }));
+      });
+    });
+    await new Promise<void>((r) => api.listen(sock, r));
+    const env = { ...process.env, HOME: dir, HATCHERY_COMPUTE_SOCKET: sock, HATCHERY_FORWARD_CHECK_MS: "500" };
+    const call = (args: Record<string, unknown>) =>
+      new Promise<{ isError?: boolean; text: string }>((resolve) => {
+        const c = spawn(process.execPath, [shim], { env, stdio: ["pipe", "pipe", "inherit"] });
+        let out = "";
+        c.stdout.on("data", (d) => {
+          out += d;
+          if (out.includes("\n")) {
+            const r = JSON.parse(out.split("\n")[0]).result;
+            c.stdin.end();
+            resolve({ isError: r.isError, text: r.content[0].text });
+          }
+        });
+        c.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "forward", arguments: args } }) + "\n");
+      });
+    const fetch = (h: string, port: number) =>
+      new Promise<string | null>((resolve) => {
+        const r = httpGet({ host: h, port, path: "/hello.txt", timeout: 3000 }, (res) => {
+          let t = "";
+          res.on("data", (d) => (t += d));
+          res.on("end", () => resolve(t));
+        });
+        r.on("error", () => resolve(null));
+        r.on("timeout", () => r.destroy());
+      });
+    const until = async (fn: () => Promise<boolean>, ms = 20_000) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (await fn()) return true;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return fn();
+    };
+    const state = () => JSON.parse(readFileSync(join(dir, ".ssh/hatchery-compute/forwards.json"), "utf8")).forwards as { port: number; pid: number; sshPid: number; restarts: number }[];
+    try {
+      const svc = await sshExec({
+        ...base,
+        command: "mkdir -p /srv/fwd && echo hello-from-machine > /srv/fwd/hello.txt && cd /srv/fwd && (setsid python3 -m http.server 8765 --bind 127.0.0.1 >/dev/null 2>&1 &) && sleep 1",
+      });
+      assert.equal(svc.exitCode, 0, svc.stderr);
+      // the shim stores the key + ssh config from list; then forward
+      const port = 28765;
+      const st = await call({ action: "start", port, machine: name, remote_port: 8765 });
+      assert.ok(!st.isError, st.text);
+      assert.equal(JSON.parse(st.text).state, "up", st.text);
+      assert.equal(await fetch("127.0.0.1", port), "hello-from-machine\n");
+      const ext = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal);
+      assert.ok(ext, "container has an external IPv4");
+      assert.equal(await fetch(ext!.address, port), "hello-from-machine\n", "bound to 0.0.0.0, not just localhost");
+
+      const busy = await call({ action: "start", port, machine: name, remote_port: 8765 });
+      assert.match(busy.text, /already forwarded/);
+
+      const before = state()[0];
+      process.kill(before.sshPid, "SIGKILL");
+      assert.ok(
+        await until(async () => {
+          const f = state()[0];
+          return !!f && f.restarts >= 1 && f.sshPid > 0 && f.sshPid !== before.sshPid && (await fetch("127.0.0.1", port)) === "hello-from-machine\n";
+        }),
+        "the supervisor restarts ssh",
+      );
+
+      const stop = await call({ action: "stop", port });
+      assert.ok(!stop.isError, stop.text);
+      assert.ok(await until(async () => (await fetch("127.0.0.1", port)) === null, 5000), "stopped");
+      assert.deepEqual(state(), []);
+    } finally {
+      try {
+        for (const f of state()) for (const pid of [f.pid, f.sshPid]) if (pid) try { process.kill(pid, "SIGKILL"); } catch {}
+      } catch {}
+      await sshExec({ ...base, command: "pkill -f 'http.server 8765' || true" });
+      api.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

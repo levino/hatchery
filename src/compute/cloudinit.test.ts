@@ -1,6 +1,6 @@
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -210,6 +210,40 @@ describe("hatchery-workdir", () => {
     rmSync(join(d, "keep"));
     git(drone, "push", "-q", d, "HEAD:main");
     assert.equal(readFileSync(join(d, "f"), "utf8"), "1");
+    // .hatchery-env is git-excluded: the checkout stays clean
+    assert.equal(git(d, "status", "--porcelain"), "");
+  });
+
+  test("per-folder port range + compose project in .hatchery-env, stable, distinct under concurrency", async () => {
+    const w = join(root, "work2");
+    const helper = join(root, "hatchery-workdir2");
+    writeFileSync(helper, workdirHelperScript(w), { mode: 0o755 });
+    const env = (n: string) =>
+      Object.fromEntries(
+        execFileSync("sh", ["-c", `. '${join(w, n)}/.hatchery-env' && echo "$PORT_BASE $PORT_MAX $COMPOSE_PROJECT_NAME $HATCHERY_WORKDIR"`], { encoding: "utf8" })
+          .trim()
+          .split(" ")
+          .map((v, i) => [["base", "max", "project", "dir"][i], v]),
+      );
+    execFileSync(helper, ["s-aaaaaa"]);
+    execFileSync(helper, ["Lead.Two"]);
+    assert.deepEqual(env("s-aaaaaa"), { base: "20000", max: "20099", project: "s-aaaaaa", dir: join(w, "s-aaaaaa") });
+    assert.deepEqual(env("Lead.Two"), { base: "20100", max: "20199", project: "lead-two", dir: join(w, "Lead.Two") });
+    execFileSync(helper, ["s-aaaaaa"]);
+    assert.equal(env("s-aaaaaa").base, "20000", "same name keeps its range");
+    // 12 folders at once, each twice: every name exactly one index, no index twice
+    const names = Array.from({ length: 12 }, (_, i) => `p${i}`);
+    const run = (n: string) =>
+      new Promise<void>((res, rej) => {
+        const c = spawn(helper, [n], { stdio: "ignore" });
+        c.on("exit", (code) => (code === 0 ? res() : rej(new Error(`${n}: exit ${code}`))));
+      });
+    await Promise.all([...names, ...names].map(run));
+    const lines = readFileSync(join(w, ".hatchery-ports"), "utf8").trim().split("\n").map((l) => l.split(" "));
+    assert.equal(lines.length, 14);
+    assert.equal(new Set(lines.map((l) => l[0])).size, 14);
+    assert.deepEqual(lines.map((l) => Number(l[1])).sort((a, b) => a - b), Array.from({ length: 14 }, (_, i) => i));
+    assert.equal(new Set(names.map((n) => env(n).base)).size, 12);
   });
 });
 

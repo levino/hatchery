@@ -1,8 +1,8 @@
 {
   "id": "hatchery",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "name": "Hatchery Drone Setup",
-  "description": "SSH keys, Tailscale join, git/gh credential helpers, Claude auth (inference-only token or, per drone, /login), hatchery-compute MCP server + skill for disposable worker machines",
+  "description": "SSH keys, Tailscale join, git/gh credential helpers, Claude auth (inference-only token or, per drone, /login), hatchery-compute MCP server + skill for the shared work machine (port forwards via ssh)",
   "installsAfter": [
     "ghcr.io/devcontainers/features/github-cli",
     "ghcr.io/devcontainers/features/node"

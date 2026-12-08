@@ -2,11 +2,14 @@
 
 Each drone gets **one shared work machine** (Hetzner Cloud) for the heavy part of
 its work — dependency installs, builds, test suites, `docker compose`, Postgres
-stacks. All agents of the drone use it, each in its own folder `/work/<agent>`.
-Code is edited in the drone's worktrees; the work machine installs, builds and
-tests. It starts small, is replaced by a bigger one only when it has been at its
-limit for a long time, and is deleted when idle at the end of a paid hour. No warm
-pools, no slots. Issue: levino/hatchery#10.
+stacks. All agents of the drone use it — also several independent Claude sessions
+(orchestrators) at once — each in its own folder `/work/<agent>` with its own port
+range and compose project. Code is edited in the drone's worktrees; the work machine
+installs, builds and tests. It starts small, is replaced by a bigger one only when it
+has been at its limit for a long time (or someone overrides that with a logged
+reason), and is deleted when idle at the end of a paid hour. No warm pools, no slots.
+Services on it are reached through `forward` (an `ssh -L` from the drone); the
+machine itself is not in the tailnet unless the host opts in. Issue: levino/hatchery#10.
 
 <figure style={{margin: "1.5rem 0"}}>
   <svg viewBox="0 0 860 335" role="img" aria-label="Architecture: drone, host creds-service, Hetzner" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
@@ -92,7 +95,9 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
   `/usr/local/bin`) creates it as a git repo with
   `receive.denyCurrentBranch=updateInstead` and prints the path (idempotent), so
   `git push hc-…:/work/<agent> HEAD:main` from the drone updates the checkout there.
-  `exec` with `workdir` runs in `/work/<workdir>` and creates it the same way if missing.
+  It also writes the folder's `.hatchery-env` (port range, compose project; see
+  "Several orchestrators"). `exec` with `workdir` runs in `/work/<workdir>`, creates it
+  the same way if missing (or if it has no `.hatchery-env` yet) and sources `.hatchery-env`.
   Machines from before this change still have `/work` itself as a repo; pushing
   there keeps working and the rescue handles both layouts.
 - **Edit in the drone, build on the machine.** The orchestration host has little disk
@@ -110,11 +115,126 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
   reaper once idle at the end of its paid hour. Nothing is copied — every agent pushes
   its branch to the new machine. Old and new together need `maxMachinesPerDrone` ≥ 2
   (the default); `create` with `force_new` does the same without naming the old machine.
+  Both need a `reason` and are refused unless the current machine shows
+  `upgradeSuggested` or the caller passes `override: true` — see "Several orchestrators".
 - **Billing per started hour.** Hetzner bills every started hour, so a machine is never
   deleted early in its paid hour for being idle: the reaper deletes it when it has been
   idle for `idleMinutes` (20) **and** at most `hourEndMinutes` (8) of its current paid hour
   are left. `destroy` still deletes at once, but the tool description and the skill tell
   agents not to destroy the shared machine unless they are the lead and the work is done.
+
+## Several orchestrators
+
+A drone (or environment) may run several independent Claude Code sessions at once, each
+with its own MCP shim process. They share **one** work machine — that is the rule; a
+second machine needs a reason that holds up.
+
+**Names.** The shim gives every session its own agent name: `HATCHERY_AGENT_NAME` if
+it is set (and a valid folder name), else `s-` plus the first six hex characters of the
+session's run id, e.g. `s-1a2b3c`. `create` sends it as `agent` when the caller gives
+none, so two sessions never share `/work/<agent>` by accident. Tool results show it as
+`yourFolder` (and `list` as `yourAgentName`); the machine's `howToUse` and every notice
+use the real folder instead of `/work/<agent>`. Sub-agents of a session use
+`<name>-<sub>`. `hatchery-compute-mcp --agent-name` prints the name a new process
+would get from the environment.
+
+**Justified replacement only.** `create` with `force_new` and `resize` replace the work
+machine for every agent of the drone. Both require a non-empty `reason` (400 otherwise).
+The service refuses them with 403 (`LimitError`, the message gives the current load and
+says why) unless the current work machine shows `upgradeSuggested` or the caller passes
+`override: true`. Every machine records why it exists as `createdBecause` — "first work
+machine of the drone", "no active work machine", "upgradeSuggested on &lt;old&gt;:
+&lt;upgradeReason&gt;" or "override: &lt;reason&gt;" — in the ledger, in the host log line
+("because: …") and in `list`. `maxMachinesPerDrone` still applies on top.
+
+**One new machine per decision.** Two sessions that hit the limit at the same moment
+both call `resize`. The decision is made inside the service mutex, per drone:
+
+1. If a replacement for this drone is already being created, the caller waits for it and
+   gets it back with `reused: true` and a note — no second create.
+2. Otherwise, if the caller's view `from` (the machine it last saw as active) is no
+   longer the work machine, the current work machine is returned (`reused: true`):
+   someone else already replaced it. `resize` always has a view — the machine in its
+   path; the shim sends the active machine the session last saw in `list`/`create`/
+   `resize` (or one an exec notice pointed to) when the caller names none. `create`
+   with `force_new` passes `from` the same way.
+3. Without `from` (an old shim, a direct socket call), a work machine younger than 10
+   minutes counts as "created after the caller looked" and is returned likewise.
+4. Only then are `upgradeSuggested`/`override` checked and a new machine created.
+
+**Handover.** A retiring machine keeps working: `exec` on it succeeds, but the result
+carries `replacedBy` and a `notice` — "This machine is retiring; the drone's machine is
+now &lt;new&gt; (&lt;type&gt;). Push your branch to it: …" (or, while no new machine is
+ready yet, that a replacement may still be booting). `list` and `host_status` carry the
+same fields on retiring machines and mark the current one with `active: true`. The shim
+puts any `notice` first in the tool result (`NOTICE: …`), adds the session's own folder,
+and names the session's port forwards that still point at the old machine.
+
+**No collisions on the shared machine.** `hatchery-workdir <name>` gives each folder its
+own share of the machine and writes it to `/work/<name>/.hatchery-env`:
+
+- `PORT_BASE` = 20000 + 100 × index and `PORT_MAX` = `PORT_BASE` + 99. The index is
+  allocated once per name in `/work/.hatchery-ports` (one `<name> <index>` line each,
+  smallest free index first) while holding `flock` on `/work/.hatchery-ports.lock`, so
+  concurrent calls never hand out a range twice and a name keeps its range. At most 455
+  folders fit below port 65536.
+- `COMPOSE_PROJECT_NAME` = the folder name, lowercased, `.` replaced by `-`, so
+  `docker compose` prefixes containers, networks and volumes per folder.
+- `HATCHERY_WORKDIR` = the folder.
+
+The file is listed in the repo's `.git/info/exclude`, so it never makes the checkout
+dirty (pushes with `updateInstead` keep working, the rescue does not bundle it). `exec`
+with `workdir` sources it; from Bash it is `cd /work/<name> && . ./.hatchery-env`. The
+skill tells agents to use only `$PORT_BASE`..`$PORT_MAX`, never fixed ports, and to
+prefix any Docker container, network or volume they name by hand with the folder name.
+
+**Coordination.** `list` is the shared picture: `agents` (who used the machine in the last
+15 minutes), `workDirs` (whose folders are on it), the load fields, `createdBecause`. The
+skill's rules: one machine per drone; don't create or resize without need; a resize
+moves everybody, so state the reason; never touch another session's folder, containers
+or processes.
+
+## Port forwarding (`forward`)
+
+The drone (or environment) is in the tailnet, the work machine need not be. To show the
+user a dev server or preview, the shim's `forward` tool runs, from the drone,
+
+```sh
+ssh -F ~/.ssh/hatchery-compute/config -N -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes \
+    -L 0.0.0.0:<port>:localhost:<remote_port> hc-<name>
+```
+
+and reports `http://<drone>:<port>`, where `<drone>` is the drone's tailnet name
+(`tailscale status --json`, `Self.DNSName`, else `Self.HostName`, else the hostname).
+
+- `{action: "start", port?, machine?, remote_port?}`: `machine` defaults to the active
+  machine the session last saw; `port` to the first port of the session's range that is
+  not forwarded yet (`$PORT_BASE`, read through `exec` from its `.hatchery-env`);
+  `remote_port` to `port`. Refused: ports below 1024, a port that is already forwarded,
+  a port something in the drone already listens on (the error suggests the range), and
+  retiring machines (the error names the active one). The call returns once the local
+  port answers (or the tunnel is still retrying, `state: "starting"`).
+- `{action: "list"}`: every forward with `url`, `running` (supervisor), `sshUp`,
+  `restarts`, `lastError`; dead entries (e.g. after a drone restart) are pruned and shown
+  as `removed`.
+- `{action: "stop", port}`: ends supervisor and ssh.
+
+Each forward is kept up by a supervisor, the shim itself started as
+`hatchery-compute-mcp --forward-supervisor <port>`, **detached** from the MCP session: a
+forward lives as long as the drone, not as long as the session that started it. It
+restarts ssh when it exits (backoff 1 s doubling to 30 s, reset after a minute up) and
+stops by itself — removing its entry, with the reason in
+`~/.ssh/hatchery-compute/forward-<port>.log` — when the machine's ssh config entry is
+gone (the shim forgot the machine) or `GET /machines` no longer lists it or lists it as
+retiring (checked every 60 s). State: `~/.ssh/hatchery-compute/forwards.json` (port,
+machine, remote port, supervisor and ssh pid, restarts), written under a lock directory.
+After a resize the notice tells the agent to start its forwards again on the new machine;
+the host side knows nothing about forwards.
+
+**Tailnet join is optional.** `compute.tailnet` (Headscale pre-auth keys, see
+hatchery-v2) still works, but is off unless the block says `"enabled": true`. With it,
+`list` shows `tailnetHost` and services are reachable directly as well.
 
 ## Load, billing and idle view
 
@@ -138,6 +258,9 @@ ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machi
     <tr><td><code>workDirs</code></td><td>folders in <code>/work</code> at the last sample</td></tr>
     <tr><td><code>upgradeSuggested, upgradeReason, suggestedType</code></td><td><code>atLimitMinutes ≥ upgradeAfterMinutes</code> or <code>oomKills60m ≥ 2</code>; next type on the path above that is offered</td></tr>
     <tr><td><code>retiring</code></td><td>replaced by a newer machine; deleted once idle at its hour end</td></tr>
+    <tr><td><code>active</code></td><td>the drone's current work machine (live, ready, not retiring, newest) — the one <code>create</code> hands out</td></tr>
+    <tr><td><code>createdBecause</code></td><td>why the machine exists (first machine, no active machine, <code>upgradeSuggested on …</code>, <code>override: &lt;reason&gt;</code>)</td></tr>
+    <tr><td><code>notice, replacedBy</code></td><td>only on retiring machines: where the drone's work moved, and what to do (see "Several orchestrators")</td></tr>
   </tbody>
 </table>
 
@@ -148,7 +271,8 @@ All bodies JSON (max 64 KiB, else 413). Every request carries `X-Hatchery-Run: <
 `POST /heartbeat` (400 without), and any request that carries it counts as a heartbeat.
 A run id belongs to the first drone that used it (409 from any other drone).
 Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
-403 = a limit refused, the message says which and what to do (ask the lead);
+403 = a limit refused, the message says which and what to do (ask the lead) — including
+`force_new`/`resize` without `upgradeSuggested` or `override`;
 404 = not this drone's machine (other drones' names are never revealed);
 502 = the provider refused (message redacted, no tokens);
 503 = the provider has no capacity for that type in the location right now (Hetzner 412
@@ -164,28 +288,31 @@ Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
     <tr><td><code>POST /heartbeat</code></td><td>–</td><td><code>{"{ ok }"}</code></td></tr>
     <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, machines, spentTodayEur, budgetLeftEur }"}</code>; <code>machines</code> = this drone's machines with the load/billing/idle view (no keys)</td></tr>
     <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits }"}</code>. Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
-    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one, else a new one after it is ready</td></tr>
+    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new?, from?, override? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one, else a new one after it is ready. With <code>force_new</code>: a replacement, or an already made one with <code>reused: true</code> (see "Several orchestrators")</td></tr>
     <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, work machine first, then retiring ones</td></tr>
     <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>, deletes at once</td></tr>
-    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec? }"}</code></td><td><code>{"{ exitCode, stdout, stderr }"}</code> (each capped at 64 KiB, tail kept)</td></tr>
-    <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason? }"}</code></td><td><code>{"{ machine, retiring, note }"}</code>: the new work machine; <code>retiring</code> = the drone's machines now retiring. Without the run header the old machine's run is used</td></tr>
+    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec? }"}</code></td><td><code>{"{ exitCode, stdout, stderr, notice?, replacedBy? }"}</code> (each capped at 64 KiB, tail kept; <code>notice</code> on a retiring machine)</td></tr>
+    <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason, override? }"}</code></td><td><code>{"{ machine, reused, retiring, note }"}</code>: the new work machine (or, <code>reused: true</code>, the one another agent already made); <code>retiring</code> = the drone's machines now retiring. Without the run header the old machine's run is used</td></tr>
   </tbody>
 </table>
 
-`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, costEur }`
+`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, costEur, active, createdBecause?, notice?, replacedBy? }`
 plus the fields of the load/billing/idle view above.
 `sshCommand` expects the private key at `keyFile` (`~/.ssh/hatchery-compute/<name>`), where the shim stores it.
 `exec`: `timeout_sec` default 600, max 3600 (400 above); 409 while the machine is not ready;
 `workdir` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (400 otherwise).
-`resize`: 400 if the machine already has that type; if the new machine does not come up it
-is deleted and nothing retires.
+`resize`: 400 without `reason` or if the machine already has that type; 403 without
+`upgradeSuggested`/`override`; if the new machine does not come up it is deleted and
+nothing retires (callers that waited for it get the error too).
 
 ### MCP tools
 
 The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
-`features/hatchery/hatchery-compute-mcp.mjs`) maps one tool to each endpoint: `host_status`,
-`offers`, `create` (`force_new`), `list`, `exec` (`workdir`), `destroy`, `resize`. It sends
-`POST /heartbeat` every 60 s. The hatchery feature registers it (user scope) and installs the
+`features/hatchery/hatchery-compute-mcp.mjs`, version 1.14.0 with the feature) maps one tool
+to each endpoint: `host_status`, `offers`, `create` (`force_new`, `from`, `override`), `list`,
+`exec` (`workdir`), `destroy`, `resize` (`machine` optional, `override`), plus the local
+`forward`. It sends `POST /heartbeat` every 60 s, fills in the session's agent name and the
+implicit `from`, and puts notices first. The hatchery feature registers it (user scope) and installs the
 `hatchery-compute` skill in post-start, but only when `compute.sock` exists. The `resize` tool
 keeps the old machine's ssh alias (it is retiring, not gone); `list` drops aliases of machines
 that no longer exist.
@@ -480,7 +607,8 @@ Machines are **deleted, never stopped** — stopped Hetzner servers are still bi
 
 1. Agents edit in their own worktrees of the drone's repo and push their branch to the
    shared machine: `git push hc-<name>:/work/<agent> HEAD:main` (after
-   `ssh hc-<name> hatchery-workdir <agent>` once). Installs, builds and tests run there.
+   `ssh hc-<name> hatchery-workdir <agent>` once). Installs, builds and tests run there,
+   with the folder's `.hatchery-env` sourced.
 2. Results come back the same way, promptly: `git fetch hc-<name>:/work/<agent> <branch>`
    (or `scp` for files).
 3. The lead merges the sub-agent branches **locally** — they already live in the same
@@ -506,7 +634,8 @@ cloud-init sets `chpasswd: { expire: false }`: Hetzner gives root an expired pas
 when a server is created without provider `ssh_keys`, and sshd would then refuse every
 non-interactive command ("Your password has expired"). It writes
 `/usr/local/bin/hatchery-workdir`, creates `/work` and touches the ready marker only
-once git, `/work` and the helper are in place. The load sample needs `procps` (`free`)
+once git, `/work` and the helper are in place. The helper uses `flock` (util-linux, in
+every Debian/Ubuntu image) for the port index; without it the index is unlocked. The load sample needs `procps` (`free`)
 and `iproute2` (`ss`); without `ss` the SSH-session count is unknown and only load
 counts as busy.
 

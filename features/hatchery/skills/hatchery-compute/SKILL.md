@@ -16,17 +16,20 @@ with worktrees full of `target/`, `node_modules` and test-runner temp (one drone
 CPU is for thinking, not compiling. The work machine is a cloud server rented per hour; it has the
 disk and the cores.
 
-Tools: `list`, `create`, `exec`, `resize`, `host_status`, `offers`, `destroy`. If they say compute
-is not enabled for this drone, work locally (keep it light).
+Tools: `list`, `create`, `exec`, `resize`, `forward`, `host_status`, `offers`, `destroy`. If they
+say compute is not enabled for this drone, work locally (keep it light).
 
 ## One shared machine per drone
 
 - **Call `list` first.** There is normally exactly one work machine per drone, shared by all its
-  agents. `create` returns it if it exists (`reused: true`); only if there is none does it create
-  one (default type, normally `cx43`: 8 vCPU / 16 GB, about €0.03/h). Give a concrete `reason`
-  and your `agent` name.
-- **Work only in your own folder `/work/<agent>`** (e.g. `/work/lead`, `/work/tester-1`). Other
-  agents work next to you on the same machine; never touch their folders.
+  agents (`active: true`). `create` returns it if it exists (`reused: true`); only if there is none
+  does it create one (default type, normally `cx43`: 8 vCPU / 16 GB, about €0.03/h). Give a
+  concrete `reason`.
+- **Work only in your own folder.** Every Claude session has its own agent name — `yourAgentName`
+  / `yourFolder` in `list` and `create`, e.g. `s-1a2b3c` → `/work/s-1a2b3c` (or
+  `HATCHERY_AGENT_NAME` if set). Omit `agent` and you get it. Sub-agents use
+  `<your name>-<sub>` (e.g. `/work/s-1a2b3c-tester-1`). Others work next to you on the same
+  machine; never touch their folders. Below, `<you>` means your folder name.
 - **Don't `destroy` it** unless you are the lead, all work is done and fetched back. The host deletes
   it by itself when it has been idle (20 min) and its current paid hour is about to end — Hetzner
   bills every started hour, so deleting early saves nothing.
@@ -38,24 +41,45 @@ is not enabled for this drone, work locally (keep it light).
 ## Getting code there and running it
 
 ```bash
-ssh hc-mydrone-ab12 hatchery-workdir lead          # once: /work/lead as a push-ready git repo
-git push hc-mydrone-ab12:/work/lead HEAD:main      # updates the checkout in /work/lead
-ssh hc-mydrone-ab12 'cd /work/lead && pnpm install && pnpm test'
+ssh hc-mydrone-ab12 hatchery-workdir <you>           # once: push-ready git repo + .hatchery-env
+git push hc-mydrone-ab12:/work/<you> HEAD:main       # updates the checkout in /work/<you>
+ssh hc-mydrone-ab12 'cd /work/<you> && . ./.hatchery-env && pnpm install && pnpm test'
 ```
 
 The `sshAlias` (`hc-…`) comes from `list`/`create`; key and ssh config are set up for you. Push
 again after new commits (`git push -f …` after a rebase); uncommitted changes are not pushed —
-commit first (a WIP commit is fine). The `exec` tool with `workdir: "lead"` runs a command in
-`/work/lead` (and creates it if needed); for long or streaming output use `ssh` from Bash.
+commit first (a WIP commit is fine). The `exec` tool with `workdir: "<you>"` runs a command in
+`/work/<you>` (creates it if needed) with `.hatchery-env` already sourced; for long or streaming
+output use `ssh` from Bash (then source it yourself, as above).
+
+## Ports, Docker names, previews: no collisions
+
+`hatchery-workdir` gives every folder its own share of the machine in `/work/<you>/.hatchery-env`:
+
+- `PORT_BASE`..`PORT_MAX` (100 ports, e.g. 20100..20199). **Use only these, never fixed ports**:
+  `PORT=$PORT_BASE pnpm dev`, Postgres on `$((PORT_BASE+1))`, and so on. Another orchestrator's
+  `pnpm dev` on 3000 would collide with yours.
+- `COMPOSE_PROJECT_NAME=<you>` (lowercased, `.` → `-`): `docker compose` prefixes containers,
+  networks and volumes with it. Name everything you create by hand with the same prefix
+  (`docker run --name <you>-pg`, `docker network create <you>-net`); never `docker rm -f` or
+  `docker system prune` what isn't yours. Publish compose ports from your range
+  (`"${PORT_BASE}:5432"`).
 
 **docker compose** with `DOCKER_HOST=ssh://hc-…` runs on the machine, so bind mounts resolve
-**there** — run it from your folder: `ssh hc-… 'cd /work/lead && docker compose up -d'`.
+**there** — run it from your folder: `ssh hc-… 'cd /work/<you> && . ./.hatchery-env && docker compose up -d'`.
+
+**Seeing a service** (dev server, preview, DB UI): the machine is not in the tailnet, this drone is.
+`forward {action: "start"}` opens a supervised `ssh -L` from the drone to your first port
+(`$PORT_BASE`; or `port`, `remote_port`) and returns `http://<drone>:<port>` for the user. It
+restarts if it drops and stops by itself when the machine retires or is gone. `forward {action:
+"list"}` shows them, `{action: "stop", port}` ends one. Ports below 1024 and ports already used in
+the drone are refused.
 
 ## Getting results back
 
-- Commits made on the machine: `git fetch hc-mydrone-ab12:/work/lead my-branch`, then merge or
+- Commits made on the machine: `git fetch hc-mydrone-ab12:/work/<you> my-branch`, then merge or
   cherry-pick.
-- Files (reports, snapshots, logs): `scp hc-mydrone-ab12:/work/lead/report.xml .`
+- Files (reports, snapshots, logs): `scp hc-mydrone-ab12:/work/<you>/report.xml .`
 - Build artifacts stay on the machine and die with it — only bring back what you need.
 
 ## When the machine is too small
@@ -65,12 +89,34 @@ commit first (a WIP commit is fine). The `exec` tool with `workdir: "lead"` runs
 `minutesLeftInPaidHour` and `upgradeSuggested` (+ `upgradeReason`, `suggestedType`).
 
 - Start small. Only if `upgradeSuggested` is true **and** your work is CPU/RAM-bound, call
-  `resize` with the next bigger type: `cx53` (16 shared vCPU / 32 GB, about €0.056/h), then
-  `ccx33`/`ccx43` (dedicated vCPU) only if shared CPU is too slow.
+  `resize` with the next bigger type and a `reason`: `cx53` (16 shared vCPU / 32 GB, about
+  €0.056/h), then `ccx33`/`ccx43` (dedicated vCPU) only if shared CPU is too slow. Without
+  `upgradeSuggested` the host refuses (403); `override: true` exists for the case your lead or the
+  user decided otherwise — it is logged with your reason (`createdBecause`).
 - After `resize` the new machine (new name and alias) is the drone's work machine. Nothing is
-  copied: every agent pushes its branch to the new machine's `/work/<agent>` and continues there.
-  The old one is `retiring` and goes away by itself once idle.
+  copied: every agent pushes its branch to the new machine's folder and continues there; start
+  your forwards again there. The old one is `retiring` and goes away by itself once idle. Any
+  `exec`/`list` on it carries a `NOTICE:` naming the new machine — follow it.
 - Briefly busy is fine; a machine at its limit for a few minutes is not a reason to resize.
+
+## Mehrere Orchestratoren (several Claude sessions, one machine)
+
+Several independent Claude sessions (orchestrators) can work in this drone at once. They share
+**one** work machine — that is the rule, not a fallback:
+
+- **Don't create or resize without need.** `create` hands you the shared machine. `force_new`
+  and `resize` replace it **for everybody** (all other sessions must move their work), so both need
+  a `reason`, and the host refuses them unless the machine shows `upgradeSuggested` or you pass
+  `override` with a reason your lead or the user agreed to.
+- **Coordinate through `list`**: `agents` shows who used the machine in the last 15 min, `workDirs`
+  whose folders are on it, `load5`/`atLimitMinutes`/`memUsedPct` how busy it is, `createdBecause`
+  why it exists. A loaded machine with several agents on it is normal; wait or run less in
+  parallel before you resize.
+- **Resize is a shared decision.** State the reason (it is logged and shown). If two sessions
+  resize at the same time, only one new machine is created; the other gets it back with
+  `reused: true` and a note — don't retry to get "your own".
+- **Stay in your lane**: your folder, your port range, your compose project and container names.
+  Never stop, prune or reconfigure what another session runs (Docker, processes, `/work/*`).
 
 ## Limits
 
@@ -81,9 +127,9 @@ asking.
 ## Lead workflow with sub-agents
 
 1. Sub-agents edit in their own worktrees/branches of this drone's repo and each pushes its branch
-   to the shared machine's `/work/<agent>` for installs, builds and tests.
+   to its own folder on the shared machine (`/work/<you>-<sub>`) for installs, builds and tests.
 2. The lead merges the sub-agent branches locally (they are already in the shared repo), pushes
-   the result to `/work/lead` and runs the full suite there once.
+   the result to its own folder and runs the full suite there once.
 3. **One** PR to GitHub, pushed from this drone with its normal credentials.
 
 ## In a hatchery environment (v2): clone and push on the machine
@@ -93,17 +139,18 @@ no repo checkout here to push from. Instead every `ssh hc-…` from the environm
 credential socket, and git/gh **on the machine** get a short-lived token through it:
 
 ```bash
-ssh hc-contro-ab12 hatchery-workdir lead
-ssh hc-contro-ab12 'cd /work/lead && git clone https://github.com/org/repo && cd repo && pnpm install && pnpm test'
-ssh hc-contro-ab12 'cd /work/lead/repo && git push origin my-branch'
+ssh hc-contro-ab12 hatchery-workdir <you>
+ssh hc-contro-ab12 'cd /work/<you> && git clone https://github.com/org/repo && cd repo && pnpm install && pnpm test'
+ssh hc-contro-ab12 'cd /work/<you>/repo && git push origin my-branch'
 ```
 
 - It works **only while that ssh connection is open**; the token is revoked when it ends. Without
   a session git on the machine says "no SSH session with credential forwarding" — by design.
 - Only the project's repos are allowed (403 otherwise: ask the user for
   `hatchery repo connect <project> <org/repo>`).
-- If `list` shows a `tailnetHost`, a dev server on the machine is reachable for the user at
-  `http://<tailnetHost>:<port>`.
+- To show a dev server to the user use `forward` (above). Only if the host joined machines to the
+  tailnet (optional, `list` then shows `tailnetHost`) is it also reachable at
+  `http://<tailnetHost>:<port>` directly.
 
 ## Never
 

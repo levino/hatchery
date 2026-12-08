@@ -16,7 +16,7 @@ trap cleanup EXIT INT TERM
 
 docker build -q -t "$IMG" - >/dev/null <<'EOF'
 FROM debian:bookworm-slim
-RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-server git procps iproute2 ca-certificates >/dev/null \
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-server git procps iproute2 ca-certificates python3 >/dev/null \
  && mkdir -p /run/sshd /root/.ssh && chmod 700 /root/.ssh \
  && printf 'PermitRootLogin prohibit-password\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/hc.conf
 CMD ["sh", "-c", "cp /keys/id.pub /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys && exec /usr/sbin/sshd -D -e"]
@@ -29,6 +29,6 @@ docker run -d --name "$P-sshd" --network "$P" -v "$P":/keys:ro "$IMG" >/dev/null
 
 docker run --rm --network "$P" -v "$P":/keys:ro -v "$PWD":/app -w /app \
   -e HATCHERY_LIVE_SSH=1 -e HATCHERY_LIVE_SSH_HOST="$P-sshd" -e HATCHERY_LIVE_SSH_KEY=/tmp/id \
-  node:24-slim sh -c 'apt-get update -qq && apt-get install -y -qq openssh-client git >/dev/null 2>&1 \
+  node:24-slim sh -c 'apt-get update -qq && apt-get install -y -qq openssh-client git procps >/dev/null 2>&1 \
     && cp /keys/id /tmp/id && chmod 600 /tmp/id \
     && node --experimental-strip-types --test tests/compute/ssh-live.test.ts'

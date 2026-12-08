@@ -15,6 +15,9 @@ const KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n-----END OPENSSH PRIVATE
 let tmp, sock, server;
 const requests = [];
 const machines = new Map();
+/** Names the fake service reports as retiring (with replacedBy/notice). */
+const retiring = new Map();
+let portBase = 0;
 
 function machine(name, ip) {
   return { name, type: "cx22", cores: 2, ramGb: 4, ip, sshUser: "root", privateKey: KEY, sshCommand: `ssh root@${ip}`, dockerHost: `ssh://root@${ip}`, costEur: 0 };
@@ -41,9 +44,20 @@ before(async () => {
         machines.set(m.name, m);
         return json(200, { machine: m });
       }
-      if (req.method === "GET" && req.url === "/machines") return json(200, { machines: [...machines.values()] });
+      if (req.method === "GET" && req.url === "/machines") {
+        const list = [...machines.values()].map((m) => {
+          const r = retiring.get(m.name);
+          return r ? { ...m, active: false, retiring: true, replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`ssh ${r} hatchery-workdir <agent>\` once, then \`git push ${r}:/work/<agent> HEAD:main\`.` } : { ...m, active: true, retiring: false };
+        });
+        return json(200, { machines: list });
+      }
       const ex = req.url.match(/^\/machines\/([^/]+)\/exec$/);
-      if (req.method === "POST" && ex) return json(200, { exitCode: 0, stdout: "ok\n", stderr: "" });
+      if (req.method === "POST" && ex) {
+        if (/PORT_BASE/.test(body.command)) return json(200, { exitCode: 0, stdout: `${portBase} ${portBase + 99}\n`, stderr: "" });
+        const r = retiring.get(decodeURIComponent(ex[1]));
+        if (r) return json(200, { exitCode: 0, stdout: "ok\n", stderr: "", replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`git push ${r}:/work/<agent> HEAD:main\`.` });
+        return json(200, { exitCode: 0, stdout: "ok\n", stderr: "" });
+      }
       const rs = req.url.match(/^\/machines\/([^/]+)\/resize$/);
       if (req.method === "POST" && rs) {
         const m = machine(`hc-test-${machines.size + 1}`, `10.0.0.${machines.size + 1}`);
@@ -92,7 +106,9 @@ function startShim(env = {}) {
     },
     async tool(name, args = {}) {
       const r = await this.call("tools/call", { name, arguments: args });
-      return { ...r.result, data: r.result.isError ? r.result.content[0].text : JSON.parse(r.result.content[0].text) };
+      const t = r.result.content[0].text;
+      const json = t.startsWith("NOTICE: ") ? t.slice(t.indexOf("\n\n") + 2) : t;
+      return { ...r.result, data: r.result.isError ? t : JSON.parse(json) };
     },
     close() {
       child.stdin.end();
@@ -122,16 +138,18 @@ test("initialize, tools/list, ping, unknown method, tools/call + run header", as
   const list = await s.call("tools/list", {});
   assert.deepEqual(
     list.result.tools.map((t) => t.name),
-    ["host_status", "offers", "create", "list", "exec", "destroy", "resize"],
+    ["host_status", "offers", "create", "list", "exec", "destroy", "resize", "forward"],
   );
   for (const t of list.result.tools) assert.equal(t.inputSchema.type, "object");
   const tool = (n) => list.result.tools.find((t) => t.name === n);
   assert.deepEqual(tool("create").inputSchema.required, ["reason"]);
-  assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "force_new", "max_hours", "reason", "type"]);
+  assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "force_new", "from", "max_hours", "override", "reason", "type"]);
+  assert.deepEqual(tool("resize").inputSchema.required, ["type", "reason"]);
+  assert.deepEqual(tool("forward").inputSchema.properties.action.enum, ["start", "list", "stop"]);
   assert.deepEqual(Object.keys(tool("exec").inputSchema.properties).sort(), ["command", "machine", "timeout_sec", "workdir"]);
   // the model is told the shared-machine rules where it decides
   assert.match(tool("create").description, /reused: true/);
-  assert.match(tool("create").description, /\/work\/<agent>/);
+  assert.match(tool("create").description, /\/work\/s-[0-9a-f]{6} \(this session's own folder/);
   assert.match(tool("destroy").description, /Normally do NOT call this/);
   assert.match(tool("resize").description, /cx43 -> cx53 -> ccx33\/ccx43/);
 
@@ -202,13 +220,13 @@ test("create forwards force_new/type, exec forwards workdir, resize keeps the ol
   const r = await s.tool("create", { reason: "build", agent: "lead", force_new: true });
   assert.ok(!r.isError, r.data);
   assert.deepEqual(requests.at(-1).body, { reason: "build", agent: "lead", force_new: true });
-  assert.match(r.data.machine.howToUse, /\/work\/<agent>/);
+  assert.match(r.data.machine.howToUse, /\/work\/s-[0-9a-f]{6}/);
   assert.match(r.data.machine.howToUse, /hatchery-workdir/);
   const name = r.data.machine.name;
   const e = await s.tool("exec", { machine: name, command: "pnpm test", workdir: "lead" });
   assert.ok(!e.isError, e.data);
   assert.deepEqual(requests.at(-1).body, { command: "pnpm test", workdir: "lead" });
-  const rz = await s.tool("resize", { machine: name, type: "cx53" });
+  const rz = await s.tool("resize", { machine: name, type: "cx53", reason: "at limit" });
   assert.ok(!rz.isError, rz.data);
   assert.deepEqual(rz.data.retiring, [name]);
   const cfg = fs.readFileSync(path.join(s.home, ".ssh", "hatchery-compute", "config"), "utf8");
@@ -256,3 +274,248 @@ test("missing socket: every tool explains compute is not enabled", async () => {
   }
   await s.close();
 });
+
+// --- 1.14: session agent names, implicit `from`, notices -------------------------
+
+test("agent name: unique per session (s-<6>), HATCHERY_AGENT_NAME wins; shown as yourFolder", async () => {
+  const a = startShim();
+  const b = startShim();
+  const c = startShim({ HATCHERY_AGENT_NAME: "orchestrator-2" });
+  try {
+    const ra = await a.tool("create", { reason: "x" });
+    const bodyA = requests.at(-1).body;
+    const rb = await b.tool("create", { reason: "y" });
+    const bodyB = requests.at(-1).body;
+    assert.match(bodyA.agent, /^s-[0-9a-f]{6}$/);
+    assert.match(bodyB.agent, /^s-[0-9a-f]{6}$/);
+    assert.notEqual(bodyA.agent, bodyB.agent);
+    assert.equal(ra.data.machine.yourFolder, `/work/${bodyA.agent}`);
+    assert.match(ra.data.machine.howToUse, new RegExp(`hatchery-workdir ${bodyA.agent}`));
+    assert.ok(!ra.data.machine.howToUse.includes("<agent>"));
+    assert.equal(rb.data.machine.yourFolder, `/work/${bodyB.agent}`);
+    await c.tool("create", { reason: "z" });
+    assert.equal(requests.at(-1).body.agent, "orchestrator-2");
+    const l = await c.tool("list");
+    assert.equal(l.data.yourFolder, "/work/orchestrator-2");
+    assert.equal(l.data.yourAgentName, "orchestrator-2");
+    const tl = (await c.call("tools/list", {})).result.tools;
+    assert.match(tl.find((t) => t.name === "exec").description, /use "orchestrator-2"/);
+  } finally {
+    await Promise.all([a.close(), b.close(), c.close()]);
+  }
+  const out = await new Promise((resolve) => {
+    const ch = spawn(process.execPath, [SHIM, "--agent-name"], { env: { ...process.env, HATCHERY_AGENT_NAME: "../bad" } });
+    let t = "";
+    ch.stdout.on("data", (d) => (t += d));
+    ch.on("exit", () => resolve(t.trim()));
+  });
+  assert.match(out, /^s-[0-9a-f]{6}$/, "an invalid HATCHERY_AGENT_NAME falls back");
+});
+
+test("force_new and resize send the machine this session last saw as `from`; resize needs a view", async () => {
+  const s = startShim();
+  try {
+    const none = await s.tool("resize", { type: "cx53", reason: "r" });
+    assert.equal(none.isError, true);
+    assert.match(none.data, /Call list first/);
+    const c = await s.tool("create", { reason: "x" });
+    const seen = c.data.machine.name;
+    await s.tool("create", { reason: "y", force_new: true, override: true });
+    assert.equal(requests.at(-1).body.from, seen);
+    assert.equal(requests.at(-1).body.override, true);
+    const l = await s.tool("list");
+    const rz = await s.tool("resize", { type: "cx53", reason: "at limit" });
+    assert.ok(!rz.isError, rz.data);
+    assert.equal(requests.at(-1).url, `/machines/${l.data.active}/resize`);
+    assert.deepEqual(requests.at(-1).body, { type: "cx53", reason: "at limit", agent: l.data.yourAgentName });
+    assert.notEqual(l.data.active, rz.data.machine.name);
+    await s.tool("resize", { type: "ccx33", reason: "again" });
+    assert.equal(requests.at(-1).url, `/machines/${rz.data.machine.name}/resize`, "after resize the new machine is the view");
+  } finally {
+    await s.close();
+  }
+});
+
+test("notices: exec on a retiring machine and list put them first, personalised", async () => {
+  const s = startShim({ HATCHERY_AGENT_NAME: "orch-a" });
+  try {
+    const old = (await s.tool("create", { reason: "x" })).data.machine.name;
+    const fresh = (await s.tool("create", { reason: "y" })).data.machine.name;
+    retiring.set(old, fresh);
+    const e = await s.tool("exec", { machine: old, command: "true", workdir: "orch-a" });
+    const text = e.content[0].text;
+    assert.ok(text.startsWith(`NOTICE: This machine is retiring; the drone's machine is now ${fresh}`), text);
+    assert.match(text, /git push \S+:\/work\/orch-a HEAD:main/);
+    const l = await s.tool("list");
+    assert.match(l.content[0].text, new RegExp(`^NOTICE: Active work machine: \\S+ \\(cx22\\)\\. Retiring: ${old} — move your work`));
+    assert.notEqual(l.data.active, old);
+    const o = l.data.machines.find((m) => m.name === old);
+    assert.match(o.notice, /hatchery-workdir orch-a/);
+  } finally {
+    retiring.clear();
+    await s.close();
+  }
+});
+
+// --- forward (fake ssh binary) -----------------------------------------------------
+
+function fakeSsh() {
+  const bin = path.join(tmp, "fake-ssh");
+  fs.writeFileSync(
+    bin,
+    `#!${process.execPath}
+const fs = require("fs"), net = require("net");
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_SSH_LOG, JSON.stringify({ pid: process.pid, args }) + "\\n");
+const [bind, port, , rport] = args[args.indexOf("-L") + 1].split(":");
+const body = "fake " + args.at(-1) + ":" + rport;
+net.createServer((s) => s.end("HTTP/1.1 200 OK\\r\\nContent-Length: " + body.length + "\\r\\nConnection: close\\r\\n\\r\\n" + body)).listen(Number(port), bind);
+process.on("SIGTERM", () => process.exit(0));
+`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+const get = (port) =>
+  new Promise((resolve) => {
+    http.get({ host: "127.0.0.1", port, path: "/" }, (res) => {
+      let t = "";
+      res.on("data", (d) => (t += d));
+      res.on("end", () => resolve(t));
+    }).on("error", () => resolve(null));
+  });
+
+async function until(fn, ms = 8000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return fn();
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const srv = http.createServer().listen(0, "0.0.0.0", () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+test("forward: start (default port from .hatchery-env), list with URL, restart after ssh dies, stop", async () => {
+  const log = path.join(tmp, "ssh.log");
+  const env = { HATCHERY_COMPUTE_SSH: fakeSsh(), FAKE_SSH_LOG: log, HATCHERY_FORWARD_CHECK_MS: "200", HATCHERY_AGENT_NAME: "orch-f" };
+  const s = startShim(env);
+  portBase = await freePort();
+  try {
+    const m = (await s.tool("create", { reason: "x" })).data.machine.name;
+    const st = await s.tool("forward", { action: "start" });
+    assert.ok(!st.isError, st.data);
+    assert.equal(st.data.port, portBase);
+    assert.equal(st.data.remotePort, portBase);
+    assert.equal(st.data.machine, m);
+    assert.equal(st.data.state, "up");
+    assert.equal(st.data.url, `http://${os.hostname()}:${portBase}`);
+    const ex = requests.filter((r) => r.url === `/machines/${m}/exec`).at(-1);
+    assert.equal(ex.body.workdir, "orch-f");
+    assert.equal(await get(portBase), `fake ${m}:${portBase}`);
+    const first = fs.readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+    assert.deepEqual(first.args.slice(-3), ["-L", `0.0.0.0:${portBase}:localhost:${portBase}`, m]);
+    for (const o of ["ExitOnForwardFailure=yes", "ServerAliveInterval=15"]) assert.ok(first.args.includes(o), o);
+    assert.equal(first.args[first.args.indexOf("-F") + 1], path.join(s.home, ".ssh", "hatchery-compute", "config"));
+
+    // refusals: same port again, a port in use, a privileged port
+    let r = await s.tool("forward", { action: "start", port: portBase });
+    assert.match(r.data, /already forwarded/);
+    const busy = http.createServer().listen(0, "0.0.0.0");
+    await new Promise((res) => busy.once("listening", res));
+    try {
+      r = await s.tool("forward", { action: "start", port: busy.address().port });
+      assert.match(r.data, /already in use in this drone.*range \d+\.\.\d+/);
+    } finally {
+      busy.close();
+    }
+    r = await s.tool("forward", { action: "start", port: 80 });
+    assert.match(r.data, /below 1024/);
+
+    // a second one with explicit remote port
+    const p2 = await freePort();
+    r = await s.tool("forward", { action: "start", port: p2, remote_port: 3000 });
+    assert.ok(!r.isError, r.data);
+    assert.equal(await get(p2), `fake ${m}:3000`);
+
+    // ssh dies -> the supervisor restarts it
+    const lst = await s.tool("forward", { action: "list" });
+    assert.deepEqual(lst.data.forwards.map((f) => [f.port, f.running, f.sshUp]).sort(), [[portBase, true, true], [p2, true, true]].sort());
+    const f1 = JSON.parse(fs.readFileSync(path.join(s.home, ".ssh", "hatchery-compute", "forwards.json"), "utf8")).forwards.find((f) => f.port === portBase);
+    process.kill(f1.sshPid, "SIGKILL");
+    const back = await until(async () => {
+      const f = JSON.parse(fs.readFileSync(path.join(s.home, ".ssh", "hatchery-compute", "forwards.json"), "utf8")).forwards.find((x) => x.port === portBase);
+      return f && f.restarts === 1 && f.sshPid && f.sshPid !== f1.sshPid && (await get(portBase)) === `fake ${m}:${portBase}` ? f : null;
+    });
+    assert.ok(back, "restarted");
+    assert.match(back.lastError, /ssh exited \(SIGKILL\)/);
+
+    // survives the MCP session
+    await s.close();
+    assert.equal(await get(portBase), `fake ${m}:${portBase}`);
+    const stopped = await callIn(s.home, env, "forward", { action: "stop", port: portBase });
+    assert.equal(stopped.stopped, portBase);
+    assert.equal(await until(async () => (await get(portBase)) === null), true);
+    assert.equal(alive(f1.pid), false);
+    const gone = await callIn(s.home, env, "forward", { action: "stop", port: portBase }, true);
+    assert.match(gone, /no forward on port/);
+
+    // the machine retires -> its forwards stop by themselves
+    retiring.set(m, "hc-test-new");
+    const ended = await until(async () => (await get(p2)) === null, 5000);
+    assert.equal(ended, true);
+    const left = await callIn(s.home, env, "forward", { action: "list" });
+    assert.deepEqual(left.forwards, []);
+    assert.match(fs.readFileSync(path.join(s.home, ".ssh", "hatchery-compute", `forward-${p2}.log`), "utf8"), /stopped: .* is retiring; forward to hc-test-new/);
+  } finally {
+    retiring.clear();
+    killForwards(s.home);
+  }
+});
+
+/** Running (not a zombie: orphans are reparented to a PID 1 that may never reap them). */
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").length > 0;
+  } catch {
+    return true;
+  }
+}
+
+function killForwards(home) {
+  try {
+    for (const f of JSON.parse(fs.readFileSync(path.join(home, ".ssh", "hatchery-compute", "forwards.json"), "utf8")).forwards) {
+      for (const pid of [f.pid, f.sshPid]) if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+    }
+  } catch {}
+}
+
+/** One tool call in a fresh shim on an existing HOME. */
+async function callIn(home, env, name, args, expectError = false) {
+  const child = spawn(process.execPath, [SHIM], {
+    env: { ...process.env, HOME: home, HATCHERY_COMPUTE_SOCKET: sock, ...env },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const line = await new Promise((resolve) => {
+    readline.createInterface({ input: child.stdout }).once("line", resolve);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) + "\n");
+  });
+  child.stdin.end();
+  const r = JSON.parse(line).result;
+  assert.equal(!!r.isError, expectError, r.content[0].text);
+  return expectError ? r.content[0].text : JSON.parse(r.content[0].text);
+}

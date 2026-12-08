@@ -40,25 +40,69 @@ function validatePublicKey(publicKey: string): string {
   return k;
 }
 
+/** Per-folder environment written by hatchery-workdir, sourced by exec with `workdir`. */
+export const WORKDIR_ENV = ".hatchery-env";
+/** Folder -> port-range index, one `<name> <index>` line each (in /work). */
+export const PORTS_FILE = ".hatchery-ports";
+/** Port range of folder index i: PORT_BASE_START + PORT_RANGE_SIZE * i ... + PORT_RANGE_SIZE - 1. */
+export const PORT_BASE_START = 20000;
+export const PORT_RANGE_SIZE = 100;
+/** Highest index whose range still fits below 65536. */
+export const PORT_INDEX_MAX = Math.floor((65536 - PORT_BASE_START) / PORT_RANGE_SIZE) - 1;
+
 /**
  * `hatchery-workdir <name>`: creates <workDir>/<name> as a git repo whose
  * checked-out branch accepts pushes (updateInstead) and prints its path.
  * Idempotent: an existing folder/repo is kept, only the config is (re)set.
+ *
+ * Several orchestrators share one machine, so each folder also gets its own
+ * port range and docker compose project, written to <name>/.hatchery-env:
+ *   PORT_BASE / PORT_MAX   PORT_BASE_START + 100 * index ... + 99
+ *   COMPOSE_PROJECT_NAME   the folder name, lowercased, "." -> "-"
+ * The index is allocated once per name in <workDir>/.hatchery-ports (smallest
+ * free one) under flock, so concurrent calls never hand out a range twice.
+ * .hatchery-env is git-excluded (no rescue bundle, no push conflicts).
  */
 export function workdirHelperScript(workDir: string = WORK_DIR): string {
   return [
     "#!/bin/sh",
-    "# hatchery-workdir <name>: /work/<name> as a git repo that accepts pushes into its checkout.",
+    "# hatchery-workdir <name>: /work/<name> as a git repo that accepts pushes into its checkout,",
+    `# plus <name>/${WORKDIR_ENV} with this folder's port range and docker compose project name.`,
     "set -eu",
     'n="${1:-}"',
     'case "$n" in ""|.*|*[!A-Za-z0-9._-]*) echo "usage: hatchery-workdir <name>  (name: [A-Za-z0-9._-], max 64, not starting with .)" >&2; exit 2;; esac',
     '[ ${#n} -le 64 ] || { echo "hatchery-workdir: name too long (max 64)" >&2; exit 2; }',
-    `d=${shellQuote(workDir)}/"$n"`,
+    `W=${shellQuote(workDir)}`,
+    'd="$W/$n"',
+    'mkdir -p "$W"',
+    `P="$W/${PORTS_FILE}"`,
+    // One lock for the whole call: port index and git setup of the same name never interleave.
+    'exec 9>>"$P.lock"',
+    'if command -v flock >/dev/null 2>&1; then flock 9; fi',
+    'touch "$P"',
+    `idx=$(awk -v n="$n" '$1 == n { print $2; exit }' "$P")`,
+    'if [ -z "$idx" ]; then',
+    `  idx=$(awk '{ u[$2] = 1 } END { i = 0; while (i in u) i++; print i }' "$P")`,
+    `  [ "$idx" -le ${PORT_INDEX_MAX} ] || { echo "hatchery-workdir: no free port range left (${PORT_INDEX_MAX + 1} folders)" >&2; exit 1; }`,
+    '  printf "%s %s\\n" "$n" "$idx" >> "$P"',
+    "fi",
+    `base=$((${PORT_BASE_START} + ${PORT_RANGE_SIZE} * idx))`,
+    `cp=$(printf '%s' "$n" | tr 'A-Z.' 'a-z-')`,
     'mkdir -p "$d"',
     '[ -e "$d/.git" ] || git init -q -b main "$d"',
     'git -C "$d" config receive.denyCurrentBranch updateInstead',
     // Reflogs are on by default in non-bare repos; the rescue script relies on them.
     'git -C "$d" config core.logAllRefUpdates true',
+    `ex="$d/.git/info/exclude"; mkdir -p "$d/.git/info"; grep -qx '/${WORKDIR_ENV}' "$ex" 2>/dev/null || echo '/${WORKDIR_ENV}' >> "$ex"`,
+    `cat > "$d/${WORKDIR_ENV}.tmp" <<EOF`,
+    "# written by hatchery-workdir: this folder's share of the machine. Use only these ports,",
+    "# and prefix docker container/network/volume names with \\$COMPOSE_PROJECT_NAME.",
+    "export HATCHERY_WORKDIR=$d",
+    "export PORT_BASE=$base",
+    `export PORT_MAX=$((base + ${PORT_RANGE_SIZE - 1}))`,
+    "export COMPOSE_PROJECT_NAME=$cp",
+    "EOF",
+    `mv "$d/${WORKDIR_ENV}.tmp" "$d/${WORKDIR_ENV}"`,
     'echo "$d"',
     "",
   ].join("\n");

@@ -41,8 +41,10 @@ function fail(msg: string): never {
 const TAG_PREFIX_RE = /^tag:[a-z0-9-]*$/;
 
 /**
- * @returns null without a "tailnet" block; `enabled: false` when the block says so
- * or HATCHERY_HEADSCALE_API_KEY is missing (machines then simply don't join).
+ * @returns null without a "tailnet" block; `enabled: false` unless the block says
+ * `"enabled": true` (the default since 1.14: machines are reached through
+ * `forward` from the drone and need not join), or when HATCHERY_HEADSCALE_API_KEY
+ * is missing (machines then simply don't join).
  */
 export function loadTailnetConfig(raw: unknown, env: NodeJS.ProcessEnv): TailnetConfig | null {
   if (raw === undefined || raw === null) return null;
@@ -66,7 +68,7 @@ export function loadTailnetConfig(raw: unknown, env: NodeJS.ProcessEnv): Tailnet
   if (typeof exp !== "number" || !(exp >= 5 && exp <= 24 * 60)) fail("keyExpiryMinutes must be a number between 5 and 1440");
   const admins = o.admins ?? [];
   if (!Array.isArray(admins) || admins.some((a) => typeof a !== "string" || !a.trim())) fail("admins must be a list of ACL sources, e.g. [\"levin@\"]");
-  const enabledFlag = o.enabled === undefined ? true : o.enabled;
+  const enabledFlag = o.enabled === undefined ? false : o.enabled;
   if (typeof enabledFlag !== "boolean") fail("enabled must be true or false");
   const apiKey = env.HATCHERY_HEADSCALE_API_KEY ?? "";
   return {

@@ -172,6 +172,11 @@ export interface MachineRecord {
   /** Replaced by a newer machine (resize / force_new): no longer handed out by create, deleted when idle at its hour end. */
   retiring?: boolean;
   retiredAt?: string; // ISO
+  /**
+   * Why this machine exists: "first work machine of the drone", "no active work machine",
+   * "upgradeSuggested on <old>: <reason>" or "override: <reason>" (force_new / resize).
+   */
+  createdBecause?: string;
   /** Last load samples, oldest first (at most SAMPLE_KEEP). */
   samples?: LoadSample[];
   /** Last moment the machine was in use: create/exec through the service, or a busy sample. See load.ts. */

@@ -170,12 +170,14 @@ give the drone the user's whole account. If the token is missing, tell the user 
 ## hatchery-compute
 
 If the host enabled it, the drone has one shared **work machine** (`hatchery-compute` MCP tools:
-`list`, `create`, `exec`, `resize`, `host_status`, `offers`, `destroy`). Edit code here; install
-dependencies, build and test there, each agent in its own `/work/<agent>`
-(`git push <sshAlias>:/work/<agent> HEAD:main`, `git fetch` back promptly). Don't run
-`pnpm install`/`cargo build`/heavy suites in the drone. Follow the `hatchery-compute` skill:
-`list` first, don't destroy the shared machine, resize only when `upgradeSuggested`, and on a limit
-refusal (HTTP 403) stop and ask — never work around it or copy credentials onto a machine.
+`list`, `create`, `exec`, `resize`, `forward`, `host_status`, `offers`, `destroy`), shared by every
+agent and every Claude session of this drone. Edit code here; install dependencies, build and test
+there, each session in its own folder (`yourFolder` in `list`, e.g. `/work/s-1a2b3c`) with its own
+ports (`$PORT_BASE..$PORT_MAX` from its `.hatchery-env`) — never fixed ports. `git fetch` back
+promptly. Don't run `pnpm install`/`cargo build`/heavy suites in the drone. Follow the
+`hatchery-compute` skill: `list` first, don't destroy the shared machine, resize only when
+`upgradeSuggested` (it moves everybody), reach services with `forward`, and on a limit refusal
+(HTTP 403) stop and ask — never work around it or copy credentials onto a machine.
 CLAUDEMD
   chown -R 1000:1000 "$CLAUDE_DIR" 2>/dev/null || true
 fi

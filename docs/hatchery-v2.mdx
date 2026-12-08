@@ -89,8 +89,8 @@ kann. Die Quelle selbst ist klein.
     <text x="600" y="318" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Installation-Token, nur Repos des Projekts"}</text>
     <rect x="20" y="385" width="860" height="70" rx="10" style={{fill: "rgba(59,130,246,0.06)", stroke: "#3b82f6", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
     <text x="450" y="410" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 700}}>{"Tailnet (Headscale)"}</text>
-    <text x="450" y="430" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Levins Geräte · Umgebungen · Arbeitsmaschinen (ephemerer Pre-Auth-Key, getaggt)"}</text>
-    <text x="450" y="446" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"ACL: Maschine A nur für Levins Geräte und Umgebung A, nicht für andere Projekte"}</text>
+    <text x="450" y="430" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Levins Geräte · Umgebungen (Maschinen nur optional; Dienste per forward über die Umgebung)"}</text>
+    <text x="450" y="446" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"optional: Maschinen im Tailnet, ACL je Projekt (Maschine A nur für Levin und Umgebung A)"}</text>
   </svg>
   <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Der Host hält die Geheimnisse und die Umgebungen. Die Umgebung redet per SSH mit ihrer Arbeitsmaschine und leitet dabei ihren Credential-Socket mit; nur solange diese Verbindung steht, kann die Maschine die Repos des Projekts klonen und pushen.</figcaption>
 </figure>
@@ -142,18 +142,34 @@ Details in [compute.mdx](./compute.mdx). Die Regeln für v2:
   gerettet.
 - Löschen, nie stoppen: gestoppte Hetzner-Server kosten weiter.
 
-### Tailnet für Arbeitsmaschinen
+### Dienste auf der Maschine erreichen: `forward` statt Tailnet
 
-Arbeitsmaschinen treten dem Tailnet bei (Headscale, **ephemerer Pre-Auth-Key**,
-**getaggt**). So sind Dev-Server und Previews direkt von Levins Geräten erreichbar,
-ohne Port-Weiterleitung. Ephemere Knoten verschwinden aus Headscale, wenn die Maschine
-weg ist.
+Die Umgebung ist im Tailnet, die Arbeitsmaschine muss es nicht sein. Einen Dev-Server oder
+eine Preview macht der Agent mit dem MCP-Werkzeug `forward` sichtbar: Es startet in der
+Umgebung ein überwachtes `ssh -N -L 0.0.0.0:<port>:localhost:<port> hc-…` zur Maschine und
+nennt die Adresse `http://<umgebung>:<port>` (Tailnet-Name der Umgebung). Der Tunnel startet
+nach einem Abbruch neu, überlebt die Claude-Sitzung, die ihn angelegt hat, und endet von
+selbst, wenn die Maschine abgelöst wird oder weg ist. Standard-Port ist der erste Port des
+Portbereichs, den `hatchery-workdir` dem Ordner des Agents gibt (`$PORT_BASE`). Einzelheiten:
+[hatchery-compute, Port forwarding](./compute.mdx).
 
-Headscale-ACLs beschränken den Zugriff auf eine Maschine auf **Levins Geräte und die
-Umgebung, der sie gehört**. Andere Projekte und deren Maschinen sehen sie nicht.
-Entschieden: **ein Tag pro Projekt**, `tag:hc-<projekt>` für Maschinen und
-`tag:hatchery-env-<projekt>` für die Umgebung. `hatchery compute acl` druckt die passenden
-Regeln; eingespielt werden sie von Hand (Headplane), hatchery ändert die Policy nie.
+Damit braucht der Zugriff auf eine Maschine keine Headscale-ACL: Wer die Umgebung erreicht,
+erreicht über sie die weitergeleiteten Ports; die Maschine selbst hat nur ihren SSH-Port
+offen, und nur der Host-Schlüssel kommt hinein.
+
+### Tailnet für Arbeitsmaschinen (optional)
+
+Optional treten Arbeitsmaschinen dem Tailnet bei (Headscale, **ephemerer Pre-Auth-Key**,
+**getaggt**), dann sind Dienste auch direkt unter ihrem Tailnet-Namen erreichbar.
+**Standardmäßig aus**: nur mit `"enabled": true` im Block `compute.tailnet` (siehe
+Konfiguration). Ephemere Knoten verschwinden aus Headscale, wenn die Maschine weg ist.
+
+Wer es einschaltet, braucht Headscale-ACLs, die den Zugriff auf eine Maschine auf **Levins
+Geräte und die Umgebung, der sie gehört** beschränken. Entschieden: **ein Tag pro Projekt**,
+`tag:hc-<projekt>` für Maschinen und `tag:hatchery-env-<projekt>` für die Umgebung.
+`hatchery compute acl` druckt die passenden Regeln; eingespielt werden sie von Hand
+(Headplane), hatchery ändert die Policy nie. Ohne `"enabled": true` bekommt auch die
+Umgebung den gemeinsamen Drone-Key (ohne Projekt-Tag).
 
 ## Ablauf einer Aufgabe
 
@@ -192,7 +208,7 @@ Regeln; eingespielt werden sie von Hand (Headplane), hatchery ändert die Policy
     <line x1="430" y1="220" x2="262" y2="220" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
     <text x="345" y="212" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"compute: Maschine holen"}</text>
     <line x1="260" y1="260" x2="598" y2="260" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
-    <text x="515" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"anlegen (cx43), Tailnet-Join"}</text>
+    <text x="515" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"anlegen (cx43)"}</text>
     <line x1="260" y1="295" x2="428" y2="295" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "5 4"}} markerEnd="url(#seq2-arrow)" />
     <text x="345" y="287" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Name, IP, SSH-Key"}</text>
     <line x1="430" y1="335" x2="598" y2="335" style={{stroke: "#3b82f6", strokeWidth: 2.5}} markerEnd="url(#seq2-arrow-blue)" />
@@ -245,8 +261,8 @@ liegt kein Token.
   <tbody>
     <tr><td>Host (<code>hatchery-creds</code>)</td><td>GitHub-App-Key, Hetzner-Token, Headscale-Key, Ledger, SSH-Schlüssel aller Maschinen, Repo-Scope pro Projekt</td><td>–</td></tr>
     <tr><td>Umgebung</td><td><code>creds.sock</code> (Token nur für die Projekt-Repos), <code>compute.sock</code>, Claude-Token (inference-only, tmpfs), SSH-Schlüssel der eigenen Maschine</td><td>App-Key, Hetzner-Token, Headscale-Key, Zugriff auf andere Projekte</td></tr>
-    <tr><td>Arbeitsmaschine</td><td>Public Key ihres SSH-Schlüssels, ephemerer Tailnet-Knoten; <em>nur während einer SSH-Sitzung</em> den weitergeleiteten Socket</td><td>GitHub-Token auf Platte, Claude-Token, Provider-Token, Zugriff auf Repos außerhalb des Projekts</td></tr>
-    <tr><td>Levins Geräte</td><td>SSH in Umgebung und Maschine über das Tailnet</td><td>–</td></tr>
+    <tr><td>Arbeitsmaschine</td><td>Public Key ihres SSH-Schlüssels (optional: ephemerer Tailnet-Knoten); <em>nur während einer SSH-Sitzung</em> den weitergeleiteten Socket</td><td>GitHub-Token auf Platte, Claude-Token, Provider-Token, Zugriff auf Repos außerhalb des Projekts</td></tr>
+    <tr><td>Levins Geräte</td><td>SSH in die Umgebung über das Tailnet; Dienste der Maschine über die weitergeleiteten Ports der Umgebung</td><td>–</td></tr>
   </tbody>
 </table>
 
@@ -310,13 +326,13 @@ android: offen       # siehe Abschnitt Android
 
 ## Anweisungen
 - Repos auf der Arbeitsmaschine klonen, nicht in der Umgebung bauen.
-- Jeder Agent arbeitet in /work/<agent>.
+- Jeder Agent arbeitet in seinem Ordner /work/<agent>, mit seinen Ports ($PORT_BASE..$PORT_MAX).
 - Änderungen an requirements/ nur mit dem Codewort aus AGENTS.md.
 - PRs gegen main, ein PR pro Aufgabe.
 
 ## Notizen
 - Tests: pnpm turbo test; E2E braucht docker compose (Postgres).
-- Preview: pnpm dev, erreichbar über das Tailnet unter <maschine>:3000.
+- Preview: PORT=$PORT_BASE pnpm dev, dann forward {action: "start"} → http://<umgebung>:<port>.
 ```
 
 ## Android
@@ -371,9 +387,10 @@ Projekt umgezogen ist; danach werden sie weggeworfen.
    Projektbeschreibung (gebaut, lokal Ende-zu-Ende getestet).
 3. **Credential-Weiterleitung per SSH** auf die Maschinen (gebaut, lokal Ende-zu-Ende
    getestet, inklusive Widerruf).
-4. **Tailnet-Beitritt der Maschinen** mit ephemerem, getaggtem Pre-Auth-Key und ACLs
-   (gebaut, gegen lokales Headscale v0.29.3 getestet; ACLs werden gedruckt, nicht
-   eingespielt).
+4. **Dienste der Maschinen erreichen**: `forward` (ssh-Tunnel aus der Umgebung, gebaut,
+   gegen einen sshd-Container getestet). Der Tailnet-Beitritt der Maschinen mit ephemerem,
+   getaggtem Pre-Auth-Key und ACLs ist gebaut (gegen lokales Headscale v0.29.3 getestet),
+   aber **optional und standardmäßig aus**; der ACL-Schritt entfällt ohne ihn.
 5. **Ein Projekt umziehen** (hatchery selbst oder ein kleines), danach contro-code.
 6. **Android-Weg entscheiden.**
 7. **Host verkleinern.**
@@ -382,14 +399,20 @@ Projekt umgezogen ist; danach werden sie weggeworfen.
 
 - **Android**: Was testen contro-code und imap-mcp genau? Welche der drei Optionen?
 - **Token-Laufzeit**: entschieden, der creds-service widerruft (siehe Credentials).
-- **ACLs pro Projekt**: entschieden, ein Tag pro Projekt. Die Policy muss bei jedem
-  neuen Projekt angepasst werden (`hatchery compute acl` druckt sie).
+- **ACLs pro Projekt**: nur nötig, wenn Maschinen dem Tailnet beitreten (optional). Dann ein
+  Tag pro Projekt; die Policy muss bei jedem neuen Projekt angepasst werden
+  (`hatchery compute acl` druckt sie).
 - **Lokaler Checkout**: Nur per Anweisung "nicht bauen", oder zusätzlich eine harte
   Plattenquote pro Umgebung (z. B. 5 bis 10 GB)?
 - **Zugang für Levin**: Bleibt SSH in die Umgebung über das Tailnet wie heute bei den
   Drones, inklusive VS Code Remote?
-- **Mehrere Agents, eine Maschine**: Wie werden Ports und Docker-Compose-Projektnamen
-  zwischen `/work/agent-1` und `/work/agent-2` getrennt?
+- **Mehrere Agents, eine Maschine**: entschieden und gebaut. Eine Maschine pro Umgebung ist
+  die Regel, auch bei mehreren Claude-Sitzungen. Jede Sitzung hat ihren eigenen Namen
+  (`s-<6 Zeichen>` oder `HATCHERY_AGENT_NAME`) und Ordner; `hatchery-workdir` vergibt pro
+  Ordner einen Portbereich (`PORT_BASE` = 20000 + 100 × Index) und
+  `COMPOSE_PROJECT_NAME`. Neue Maschine (Resize, `force_new`) nur mit Begründung und
+  `upgradeSuggested` oder ausdrücklichem `override`; gleichzeitige Resizes ergeben eine
+  Maschine. Siehe [hatchery-compute, Several orchestrators](./compute.mdx).
 - **Wohin mit Hermes-Agenten** (Uschi, Bob)? Sie laufen heute auch auf dem Host.
 
 ## Umsetzung (Schritte 2 bis 4)
@@ -410,7 +433,7 @@ hatchery env shell contro                 # docker exec als node; --print zeigt 
 hatchery env describe contro [--edit]     # wo projekt.md liegt, aktueller Repo-Scope
 hatchery env stop|start|rm contro         # rm behält Projekt, Repo-Liste und ~/.claude
 hatchery repo connect contro org/repo     # ein bloßer Projektname meint die Umgebung
-hatchery compute acl [projekte…]          # Headscale-Regeln drucken
+hatchery compute acl [projekte…]          # Headscale-Regeln drucken (nur mit Tailnet-Beitritt)
 ```
 
 `env create` braucht Sekunden (kein Clone, kein Devcontainer-Build; im Test 16 s
@@ -437,7 +460,9 @@ installieren oder bauen, Arbeitsmaschine über das compute-MCP), das registriert
 
 ### Konfiguration
 
-`config.json`, Block `compute.tailnet` (ohne den Block treten Maschinen dem Tailnet nicht bei):
+`config.json`, Block `compute.tailnet` (optional; Maschinen treten dem Tailnet nur bei, wenn
+der Block `"enabled": true` sagt — der Standard ist aus, seit Dienste über `forward` erreichbar
+sind):
 
 ```json
 "tailnet": {
@@ -453,17 +478,17 @@ installieren oder bauen, Arbeitsmaschine über das compute-MCP), das registriert
 ```
 
 Umgebungsvariablen: `HATCHERY_HEADSCALE_API_KEY` (Pflicht für den Tailnet-Block, sonst ist
-er aus), `HATCHERY_ENV_IMAGE` (Standard `hatchery-env:latest`), `HATCHERY_ENV_NETWORK`
+er auch mit `"enabled": true` aus), `HATCHERY_ENV_IMAGE` (Standard `hatchery-env:latest`), `HATCHERY_ENV_NETWORK`
 (optional), `HATCHERY_GITHUB_API_URL` (nur für Tests).
 
-Ablauf beim Anlegen einer Maschine: Der Host erzeugt über die Headscale-API einen
+Ablauf beim Anlegen einer Maschine, wenn der Tailnet-Beitritt eingeschaltet ist: Der Host erzeugt über die Headscale-API einen
 **ephemeren, einmal nutzbaren** Pre-Auth-Key mit `tag:hc-<projekt>` und 60 Minuten
 Laufzeit, gibt ihn per cloud-init als Datei (0600) mit, die Maschine tritt bei und löscht
 die Datei. "Bereit" heißt erst, wenn Tailscale läuft. Der Tailnet-Name steht im Ledger
 und in `compute list`; beim Löschen entfernt der Host den Knoten sofort. Die Umgebung
 selbst bekommt einen nicht-ephemeren, einmal nutzbaren Key mit
-`tag:hatchery-env-<projekt>`, nur wenn sie noch nicht im Tailnet ist. Ohne Tailnet-Block
-nimmt sie den gemeinsamen Drone-Key (dann ohne Projekt-Tag).
+`tag:hatchery-env-<projekt>`, nur wenn sie noch nicht im Tailnet ist. Ohne eingeschalteten
+Tailnet-Block nimmt sie den gemeinsamen Drone-Key (dann ohne Projekt-Tag).
 
 ### Getestet und offen
 
@@ -477,7 +502,9 @@ nimmt sie den gemeinsamen Drone-Key (dann ohne Projekt-Tag).
     <tr><td>Parallele Sitzungen, Widerruf am Sitzungsende (Fake-GitHub-API)</td><td><code>tests/env/run-e2e.sh</code>, <code>src/creds/server.test.ts</code></td></tr>
     <tr><td>Pre-Auth-Key ephemer, einmal nutzbar, getaggt; Beitritt mit den cloud-init-Befehlen; Knoten beim Löschen weg</td><td><code>tests/compute/run-headscale-live.sh</code> (lokales Headscale v0.29.3), <code>src/compute/tailnet.test.ts</code></td></tr>
     <tr><td>Umgebung im Tailnet mit Projekt-Tag</td><td><code>tests/env/run-e2e.sh</code></td></tr>
-    <tr><td>Echte Hetzner-Maschine mit cloud-init, echtes GitHub, echtes Headscale mit ACLs, Previews von Levins Geräten</td><td>offen: braucht einen Live-Lauf</td></tr>
+    <tr><td>Mehrere Sitzungen, eine Maschine: eigene Namen, Begründungspflicht, ein Resize bei Gleichzeitigkeit, Übergabe-Hinweis</td><td><code>src/compute/service.test.ts</code>, <code>features/hatchery/hatchery-compute-mcp.test.mjs</code></td></tr>
+    <tr><td>Portbereich und Compose-Projekt pro Ordner, auch bei gleichzeitigen Aufrufen; <code>forward</code> erreichbar auf 0.0.0.0, Neustart nach Abbruch, Stop</td><td><code>tests/compute/run-ssh-live.sh</code>, <code>src/compute/cloudinit.test.ts</code>, Shim-Test (Fake-ssh)</td></tr>
+    <tr><td>Echte Hetzner-Maschine mit cloud-init, echtes GitHub, Previews von Levins Geräten über <code>forward</code> (optional echtes Headscale mit ACLs)</td><td>offen: braucht einen Live-Lauf</td></tr>
   </tbody>
 </table>
 

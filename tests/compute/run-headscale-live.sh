@@ -62,7 +62,7 @@ node_ts() { # run TS against the local headscale from inside the test network
 mint() {
   node_ts "
     const t = await import('/app/src/compute/tailnet.ts');
-    const cfg = t.loadTailnetConfig({ headscaleUrl: 'http://hs:8080', user: 'hatchery' }, process.env);
+    const cfg = t.loadTailnetConfig({ enabled: true, headscaleUrl: 'http://hs:8080', user: 'hatchery' }, process.env);
     const k = await t.machineTailnet(cfg).mintMachineKey('$1', '$2');
     process.stdout.write(JSON.stringify(k));"
 }
@@ -99,7 +99,7 @@ check "second join refused" "echo \"\$OUT2\" | grep -q NOT-READY"
 echo "== destroy removes the node right away"
 node_ts "
   const t = await import('/app/src/compute/tailnet.ts');
-  const cfg = t.loadTailnetConfig({ headscaleUrl: 'http://hs:8080', user: 'hatchery' }, process.env);
+  const cfg = t.loadTailnetConfig({ enabled: true, headscaleUrl: 'http://hs:8080', user: 'hatchery' }, process.env);
   await t.machineTailnet(cfg).removeMachine('hc-live-abc12345');"
 check "node gone" "! docker exec $P-hs headscale nodes list -o json | grep -q hc-live-abc12345"
 

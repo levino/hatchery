@@ -78,7 +78,7 @@ cat > "$TMP/cfg/config.json" <<'EOF'
 {
   "installations": { "e2e-org": "111" },
   "compute": {
-    "tailnet": { "headscaleUrl": "http://hs:8080", "user": "hatchery", "admins": ["hatchery@"] }
+    "tailnet": { "enabled": true, "headscaleUrl": "http://hs:8080", "user": "hatchery", "admins": ["hatchery@"] }
   }
 }
 EOF

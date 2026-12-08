@@ -12,12 +12,12 @@ import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
 import type { MachineTailnet } from "./tailnet.ts";
-import { workerUserData, WORK_DIR, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
+import { workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
 import { labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
 import { machineStatus, type MachineStatus } from "./load.ts";
 import { budgetLeft, checkCreate, clampHours, costSoFar, filterOffers, spentToday } from "./policy.ts";
-import { LABEL, RequestError } from "./types.ts";
+import { LABEL, LimitError, RequestError } from "./types.ts";
 import type { ComputeConfig, ComputeProvider, MachineRecord, Offer, ProviderMachine } from "./types.ts";
 import { msg } from "../zerg.ts";
 
@@ -56,6 +56,20 @@ export interface CreateRequest {
   agent?: string;
   /** Create a new machine even though the drone has a work machine; the old one retires. */
   force_new?: boolean;
+  /**
+   * force_new: the work machine the caller last saw. If that one was already
+   * replaced, the replacement is returned (`reused: true`) instead of a third machine.
+   */
+  from?: string;
+  /** force_new without upgradeSuggested: the caller insists (with a reason); logged as createdBecause. */
+  override?: boolean;
+}
+
+export interface ResizeRequest {
+  type: string;
+  reason: string;
+  agent?: string;
+  override?: boolean;
 }
 
 export interface Machine extends MachineStatus {
@@ -78,6 +92,13 @@ export interface Machine extends MachineStatus {
   costEur: number;
   /** Tailnet hostname (FQDN if compute.tailnet.domain is set): previews at http://<tailnetHost>:<port>. */
   tailnetHost?: string;
+  /** This is the drone's current work machine (the one create hands out). */
+  active: boolean;
+  /** Why it was created (see MachineRecord.createdBecause). */
+  createdBecause?: string;
+  /** Retiring machines: where to move (handover). */
+  notice?: string;
+  replacedBy?: string;
 }
 
 export interface AdminRow {
@@ -106,6 +127,8 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const RUN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Users (runs) of a machine are forgotten after this long. */
 const USER_RETENTION_MS = 24 * 3_600_000;
+/** force_new without `from`: a work machine younger than this counts as "created after the caller looked". */
+export const RECENT_REPLACEMENT_MS = 10 * 60_000;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -266,6 +289,7 @@ export class ComputeService {
         type: r.type,
         ready: !!r.readyAt,
         ...this.statusOf(r),
+        ...this.roleOf(r),
       })),
       spentTodayEur: b.spentTodayEur,
       budgetLeftEur: b.budgetLeftEur,
@@ -344,6 +368,37 @@ export class ComputeService {
       costEur: round2(costSoFar(rec, this.now())),
       ...(rec.tailnetHost ? { tailnetHost: this.tailnetName(rec.tailnetHost) } : {}),
       ...this.statusOf(rec),
+      ...this.roleOf(rec),
+    };
+  }
+
+  /** active / createdBecause / handover notice of a machine. */
+  private roleOf(rec: MachineRecord): { active: boolean; createdBecause?: string; notice?: string; replacedBy?: string } {
+    const cur = this.workMachine(rec.drone);
+    return {
+      active: !!cur && cur.id === rec.id,
+      ...(rec.createdBecause ? { createdBecause: rec.createdBecause } : {}),
+      ...(rec.retiring ? this.handover(rec.drone) : {}),
+    };
+  }
+
+  /** What an agent on a retiring machine must do: move to the drone's current work machine. */
+  handover(drone: string): { notice: string; replacedBy?: string } {
+    const cur = this.workMachine(drone);
+    if (!cur) {
+      return {
+        notice:
+          "This machine is retiring and the drone has no active work machine yet (a replacement may still be booting). " +
+          "Call list again in a minute, then move your work to the new machine.",
+      };
+    }
+    return {
+      replacedBy: cur.name,
+      notice:
+        `This machine is retiring; the drone's machine is now ${cur.name} (${cur.type}). Push your branch to it: ` +
+        `\`ssh ${cur.name} hatchery-workdir <agent>\` once, then \`git push ${cur.name}:/work/<agent> HEAD:main\`, and continue there. ` +
+        `Port forwards to this machine stop; start them again on ${cur.name}. Fetch anything you still need from here soon: ` +
+        `it is deleted once idle at the end of its paid hour.`,
     };
   }
 
@@ -385,44 +440,132 @@ export class ComputeService {
   /**
    * The drone's work machine. Without force_new an existing ready machine is
    * handed out (`reused: true`) instead of creating one; parallel creates of
-   * one drone wait for the same machine. With force_new a new machine is
-   * created and the previous one retires (see resize).
+   * one drone wait for the same machine. force_new replaces the work machine
+   * (see replace()): only with upgradeSuggested or `override`, and never twice
+   * for the same view.
    */
   async create(drone: string, run: string, req: CreateRequest): Promise<{ machine: Machine; reused: boolean; note?: string }> {
     if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
     if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
     if (req.force_new !== undefined && typeof req.force_new !== "boolean") throw new RequestError("force_new must be a boolean", 400);
     const agent = typeof req.agent === "string" ? req.agent : undefined;
-    if (!req.force_new) {
-      let existing = this.workMachine(drone);
-      if (!existing) {
-        const pending = this.inflight.get(drone);
-        if (pending) existing = await pending.catch(() => undefined);
-      }
-      if (existing) {
-        this.use(existing.id, run, agent);
-        const fresh = this.deps.ledger.machine(existing.id) ?? existing;
-        const wanted = req.type === undefined ? undefined : String(req.type);
-        const note =
-          `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
-          (wanted && wanted !== fresh.type
-            ? `You asked for ${wanted}, it is ${fresh.type}: call resize (only if the work is CPU/RAM-bound and upgradeSuggested), or create with force_new for a separate machine.`
-            : "");
-        return { machine: this.view(fresh), reused: true, note: note.trim() };
-      }
+    if (req.force_new) {
+      const r = await this.replace(drone, run, req, "create with force_new");
+      return { machine: this.view(r.rec), reused: r.reused, ...(r.note ? { note: r.note } : {}) };
     }
-    const p = this.createRecord(drone, run, req);
-    if (!req.force_new) {
-      this.inflight.set(drone, p);
-      p.catch(() => {}).finally(() => {
-        if (this.inflight.get(drone) === p) this.inflight.delete(drone);
-      });
+    let existing = this.workMachine(drone);
+    if (!existing) {
+      const pending = this.inflight.get(drone);
+      if (pending) existing = await pending.catch(() => undefined);
     }
+    if (existing) {
+      this.use(existing.id, run, agent);
+      const fresh = this.deps.ledger.machine(existing.id) ?? existing;
+      const wanted = req.type === undefined ? undefined : String(req.type);
+      const note =
+        `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
+        (wanted && wanted !== fresh.type
+          ? `You asked for ${wanted}, it is ${fresh.type}: call resize only if the work is CPU/RAM-bound and upgradeSuggested.`
+          : "");
+      return { machine: this.view(fresh), reused: true, note: note.trim() };
+    }
+    const first = !this.deps.ledger.state().machines.some((m) => m.drone === drone && !m.destroyedAt);
+    const p = this.createRecord(drone, run, req, first ? "first work machine of the drone" : "no active work machine");
+    this.track(drone, p);
     const rec = await p;
     return { machine: this.view(rec), reused: false };
   }
 
-  private async createRecord(drone: string, run: string, req: CreateRequest): Promise<MachineRecord> {
+  /** Registers the create that will become the drone's work machine, so others wait for it. */
+  private track(drone: string, p: Promise<MachineRecord>): void {
+    this.inflight.set(drone, p);
+    p.catch(() => {}).finally(() => {
+      if (this.inflight.get(drone) === p) this.inflight.delete(drone);
+    });
+  }
+
+  /**
+   * Replaces the drone's work machine (create with force_new, resize). One
+   * machine per drone is the rule, so inside the service mutex:
+   *
+   *  - a replacement already being created for this drone is awaited and
+   *    returned (`reused: true`): two agents resizing at once get one machine;
+   *  - `from` (the machine the caller last saw) is no longer the work machine:
+   *    the current one is returned — someone else already replaced it;
+   *  - without `from`, a work machine younger than RECENT_REPLACEMENT_MS is
+   *    returned for the same reason;
+   *  - otherwise a new machine is created only if the current one shows
+   *    upgradeSuggested or the caller passes `override: true` (+ reason);
+   *    else 403. The ground is stored as createdBecause.
+   */
+  private async replace(
+    drone: string,
+    run: string,
+    req: CreateRequest,
+    what: string,
+  ): Promise<{ rec: MachineRecord; reused: boolean; note?: string }> {
+    if (typeof req.reason !== "string" || !req.reason.trim()) {
+      throw new RequestError(`${what} needs a reason: why one shared machine is not enough (it affects every agent of this drone)`, 400);
+    }
+    if (req.override !== undefined && typeof req.override !== "boolean") throw new RequestError("override must be a boolean", 400);
+    if (req.from !== undefined && (typeof req.from !== "string" || !req.from)) throw new RequestError("from must be a machine name", 400);
+    const agent = typeof req.agent === "string" ? req.agent : undefined;
+    type Decision = { wait: Promise<MachineRecord>; why: string } | { reuse: MachineRecord; why: string } | { created: Promise<MachineRecord> };
+    const d = await this.mutex.run((): Decision => {
+      const pending = this.inflight.get(drone);
+      if (pending) return { wait: pending, why: "another agent of this drone is already creating its new work machine" };
+      const cur = this.workMachine(drone);
+      let because: string;
+      if (cur) {
+        const ageMin = Math.max(0, Math.round((this.now().getTime() - Date.parse(cur.createdAt)) / 60_000));
+        if (req.from !== undefined && req.from !== cur.name) {
+          return { reuse: cur, why: `${req.from} was already replaced: ${cur.name} (${cur.type}) is the drone's work machine since ${ageMin} min` };
+        }
+        if (req.from === undefined && this.now().getTime() - Date.parse(cur.createdAt) < RECENT_REPLACEMENT_MS) {
+          return { reuse: cur, why: `the drone's work machine ${cur.name} (${cur.type}) was created only ${ageMin} min ago` };
+        }
+        const st = this.statusOf(cur);
+        if (st.upgradeSuggested) because = `upgradeSuggested on ${cur.name}: ${st.upgradeReason}`;
+        else if (req.override === true) because = `override: ${req.reason!.trim()}`;
+        else {
+          throw new LimitError(
+            `${what} refused: ${cur.name} (${cur.type}) is the drone's shared work machine and does not show upgradeSuggested ` +
+              `(load5 ${st.load5 ?? "not sampled yet"} on ${st.cores} cores, atLimitMinutes ${st.atLimitMinutes}, ` +
+              `memUsedPct ${st.memUsedPct ?? "?"}, oomKills60m ${st.oomKills60m}). One machine per drone is the rule: share it, ` +
+              `each agent in its own /work/<agent>. A new machine retires this one for every agent of the drone, so it needs ` +
+              `upgradeSuggested, or override: true with a reason your lead or the user agreed to.`,
+          );
+        }
+      } else {
+        because = "no active work machine";
+      }
+      const p = this.createRecord(drone, run, { ...req, force_new: true }, because);
+      this.track(drone, p);
+      return { created: p };
+    });
+    if ("created" in d) return { rec: await d.created, reused: false };
+    let rec: MachineRecord;
+    if ("wait" in d) {
+      try {
+        rec = await d.wait;
+      } catch (err) {
+        const status = err instanceof RequestError ? err.status : 502;
+        throw new RequestError(`${d.why}, but that failed: ${this.redact(errText(err))}. Call list and decide again.`, status);
+      }
+    } else rec = d.reuse;
+    this.use(rec.id, run, agent);
+    rec = this.deps.ledger.machine(rec.id) ?? rec;
+    const wanted = req.type === undefined ? "" : ` You asked for ${req.type}; it is ${rec.type}.`;
+    return {
+      rec,
+      reused: true,
+      note:
+        `Not created: ${d.why}. Use ${rec.name}, it is the drone's shared work machine now (your own /work/<agent> on it).${wanted} ` +
+        `If it really is not enough, check list (load, agents) and call again with from: "${rec.name}" and a reason.`,
+    };
+  }
+
+  private async createRecord(drone: string, run: string, req: CreateRequest, createdBecause: string): Promise<MachineRecord> {
     if (req.type !== undefined && (typeof req.type !== "string" || !req.type)) {
       throw new RequestError("type must be a machine type from GET /offers", 400);
     }
@@ -470,6 +613,7 @@ export class ComputeService {
       createdAt: createdAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
       keyPath: join(keysDir, name),
+      createdBecause,
     };
 
     // Check + reserve atomically: parallel creates see each other's reservation.
@@ -550,7 +694,7 @@ export class ComputeService {
     } finally {
       this.pending.delete(name);
     }
-    this.log(`${msg.workerHatched} [${drone}] ${name} ${offer.type} ${hours}h agent=${agent}: ${rec.reason}`);
+    this.log(`${msg.workerHatched} [${drone}] ${name} ${offer.type} ${hours}h agent=${agent}: ${rec.reason} (because: ${createdBecause})`);
 
     // Real time: the boot wait polls with real sleeps (deps.now may be a fake clock in tests).
     const deadline = Date.now() + this.cfg.bootTimeoutSec * 1000;
@@ -635,14 +779,17 @@ export class ComputeService {
     if (workdir !== undefined) {
       const dir = `${WORK_DIR}/${workdir}`;
       // Older machines have no helper: fall back to a plain directory.
+      // The helper also writes the folder's .hatchery-env (port range, compose project); it is sourced here.
       script =
-        `if [ ! -d '${dir}' ]; then if command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
-        `else mkdir -p '${dir}' || exit 1; fi; fi\ncd '${dir}' || exit 1\n${command}`;
+        `if [ ! -f '${dir}/${WORKDIR_ENV}' ] && command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
+        `elif [ ! -d '${dir}' ]; then mkdir -p '${dir}' || exit 1; fi\ncd '${dir}' || exit 1\n` +
+        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n${command}`;
     }
     this.use(rec.id, run, typeof workdir === "string" ? workdir : undefined);
     try {
       const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command: script, timeoutSec: t });
-      return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+      const retiring = this.deps.ledger.machine(rec.id)?.retiring;
+      return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, ...(retiring ? this.handover(drone) : {}) };
     } finally {
       this.use(rec.id, run);
     }
@@ -651,28 +798,43 @@ export class ComputeService {
   /**
    * Moves the drone to a machine of another type: creates the new one (it
    * becomes the work machine) and retires `name` and any other active one.
-   * Nothing is copied: agents push their branches to the new machine. The old
-   * machine stays reachable and is deleted by the reaper once idle at the end
-   * of its paid hour (or by an explicit destroy).
+   * `name` is the machine the caller last saw (`from`): if it was already
+   * replaced, or a replacement is being created, that one is returned instead
+   * (`reused: true`). Needs a reason, and upgradeSuggested on the current
+   * machine or `override` (see replace()). Nothing is copied: agents push their
+   * branches to the new machine. The old machine stays reachable and is
+   * deleted by the reaper once idle at the end of its paid hour.
    */
-  async resize(drone: string, run: string, name: string, req: { type: string; reason?: string; agent?: string }) {
-    const old = this.own(drone, name);
+  async resize(drone: string, run: string, name: string, req: ResizeRequest) {
+    const old =
+      this.deps.ledger.live().find((m) => m.name === name && m.drone === drone) ??
+      this.deps.ledger.state().machines.find((m) => m.name === name && m.drone === drone);
+    if (!old) throw new RequestError(`machine ${name} not found`, 404);
     if (!req || typeof req.type !== "string" || !req.type) throw new RequestError("type is required (see GET /offers)", 400);
-    if (req.type === old.type && !old.retiring) throw new RequestError(`${name} already is a ${old.type}`, 400);
-    const next = await this.createRecord(drone, run, {
-      type: req.type,
-      reason: (req.reason?.trim() || `resize of ${name}: ${old.reason}`).slice(0, 500),
-      agent: req.agent ?? old.agent,
-      force_new: true,
-    });
+    if (!old.destroyedAt && !old.retiring && req.type === old.type) throw new RequestError(`${name} already is a ${old.type}`, 400);
+    const r = await this.replace(
+      drone,
+      run,
+      {
+        type: req.type,
+        reason: typeof req.reason === "string" ? req.reason.slice(0, 500) : req.reason,
+        agent: req.agent ?? old.agent,
+        override: req.override,
+        from: name,
+        force_new: true,
+      },
+      "resize",
+    );
     const retired = this.deps.ledger.liveForDrone(drone).filter((m) => m.retiring).map((m) => m.name);
-    this.log(`${msg.workerResized} [${drone}] ${old.name} -> ${next.name} (${next.type})`);
+    if (!r.reused) this.log(`${msg.workerResized} [${drone}] ${old.name} -> ${r.rec.name} (${r.rec.type})`);
     return {
-      machine: this.view(next),
+      machine: this.view(r.rec),
+      reused: r.reused,
       retiring: retired,
-      note:
-        `${next.name} is now the drone's work machine. ${retired.join(", ")} keep${retired.length === 1 ? "s" : ""} running until idle at the end ` +
-        `of a paid hour: push your branches to ${next.name}:/work/<agent> now and continue there.`,
+      note: r.reused
+        ? r.note!
+        : `${r.rec.name} is now the drone's work machine. ${retired.join(", ")} keep${retired.length === 1 ? "s" : ""} running until idle at the end ` +
+          `of a paid hour: push your branches to ${r.rec.name}:/work/<agent> now and continue there; start port forwards again on ${r.rec.name}.`,
     };
   }
 
