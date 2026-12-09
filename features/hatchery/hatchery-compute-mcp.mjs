@@ -702,7 +702,8 @@ const TOOLS = [
     description:
       "Load of the hatchery host this drone runs on (load average, cores, free RAM/disk, running drones), today's compute " +
       "spend/budget, and this drone's work machines with their load (load1/5/15, loadAvg60m, atLimitMinutes, memUsedPct), " +
-      "paid hour (paidUntil, minutesLeftInPaidHour), idleMinutes, agents using them, active and upgradeSuggested.",
+      "paid hour (paidUntil, minutesLeftInPaidHour), idleMinutes, agents using them, workDirUse (who used which /work folder " +
+      "last), active and upgradeSuggested. sampleAgeSec = age of the load numbers; samples older than 60 s are retaken first.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: () => api("GET", "/host_status"),
   },

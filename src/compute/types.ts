@@ -214,6 +214,15 @@ export interface MachineRecord {
   users?: MachineUser[];
   /** Entries of /work at the last sample. */
   workDirs?: string[];
+  /** Last use per /work folder, from the last sample. */
+  workDirUse?: WorkDirUse[];
+}
+
+/** A /work folder and its last use (hatchery-workdir or exec with that workdir). */
+export interface WorkDirUse {
+  name: string;
+  lastUsedAt: string; // ISO
+  lastUsedBy: string;
 }
 
 export interface MachineUser {

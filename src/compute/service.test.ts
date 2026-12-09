@@ -558,7 +558,7 @@ test("exec: workdir runs in /work/<workdir>, created by hatchery-workdir; counts
     await k.svc.exec(A, m.name, "npm test", undefined, "tester-1", "run-2");
     const cmd = k.ssh.calls.at(-1)!.command;
     assert.match(cmd, /^if \[ ! -f '\/work\/tester-1\/\.hatchery-env' \] && .*\/usr\/local\/bin\/hatchery-workdir 'tester-1'/);
-    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nif \[ -x \/usr\/local\/bin\/hatchery-node \]; then __hn=\$\(\/usr\/local\/bin\/hatchery-node env\) && eval "\$__hn"; unset __hn; fi\nnpm test$/);
+    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nprintf '%s\\n' 'tester-1' > \.hatchery-used 2>\/dev\/null \|\| true\nif \[ -x \/usr\/local\/bin\/hatchery-node \]; then __hn=\$\(\/usr\/local\/bin\/hatchery-node env\) && eval "\$__hn"; unset __hn; fi\nnpm test$/);
     const v = k.svc.list(A).machines[0];
     assert.equal(v.idleMinutes, 0);
     assert.deepEqual(v.agents.sort(), ["tester-1"]); // lead's create was 25 min ago

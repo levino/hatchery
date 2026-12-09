@@ -21,10 +21,14 @@ function s(min: number, load5: number, extra: Partial<LoadSample> = {}): LoadSam
 }
 
 test("parseSample: full output, unknown fields, garbage", () => {
-  const out = "load 1.50 2.25 3.00\ncores 8\nmem 16000 4000\nssh 3\noom 7\nwork lead\nwork tester 1\nnoise\n";
+  const out = "load 1.50 2.25 3.00\ncores 8\nmem 16000 4000\nssh 3\noom 7\nwork lead\nwork tester-1 1765188000 tester-1\nwork odd 1765188060\nnoise\n";
   assert.deepEqual(parseSample(out, at(5)), {
     sample: { at: at(5).toISOString(), load1: 1.5, load5: 2.25, load15: 3, cores: 8, memUsedPct: 75, sshSessions: 2, oomKills: 7 },
-    workDirs: ["lead", "tester 1"],
+    workDirs: ["lead", "tester-1", "odd"],
+    workUse: [
+      { name: "tester-1", lastUsedAt: "2025-12-08T10:00:00.000Z", lastUsedBy: "tester-1" },
+      { name: "odd", lastUsedAt: "2025-12-08T10:01:00.000Z", lastUsedBy: "odd" },
+    ],
   });
   const minimal = parseSample("load 0 0 0\ncores 2\n", at(0))!;
   assert.equal(minimal.sample.memUsedPct, -1);

@@ -118,8 +118,10 @@ the drone are refused.
 ## When the machine is too small
 
 `list` and `host_status` show per machine: `load1/5/15`, `loadAvg60m`, `atLimitMinutes`
-(how long load5 has been ≥ cores), `memUsedPct`, `idleMinutes`, `agents` using it,
-`minutesLeftInPaidHour` and `upgradeSuggested` (+ `upgradeReason`, `suggestedType`).
+(how long load5 has been ≥ cores), `memUsedPct`, `idleMinutes`, `agents` using it, `workDirUse`
+(per `/work` folder: who used it last, and when), `minutesLeftInPaidHour` and `upgradeSuggested`
+(+ `upgradeReason`, `suggestedType`). `sampleAgeSec` says how old these numbers are; `host_status`
+measures afresh when they are older than 60 s.
 
 - The default machine is already large. Only if `upgradeSuggested` is true **and** your work is
   CPU/RAM-bound, call `resize` with `suggestedType` (normally `ccx43`, then bigger) and a `reason`.

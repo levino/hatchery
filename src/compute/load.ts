@@ -22,7 +22,7 @@
  *                   started hour in full
  */
 import { hoursBilled } from "./policy.ts";
-import type { ComputeConfig, LoadSample, MachineRecord, Offer } from "./types.ts";
+import type { ComputeConfig, LoadSample, MachineRecord, Offer, WorkDirUse } from "./types.ts";
 
 export const SAMPLE_KEEP = 24;
 /** A user (run) counts as "currently using" a machine this long after its last create/exec. */
@@ -46,13 +46,14 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 const HOUR_MS = 3_600_000;
 
 /** Parses SAMPLE_SCRIPT output. null if the essentials (load, cores) are missing. */
-export function parseSample(stdout: string, at: Date): { sample: LoadSample; workDirs: string[] } | null {
+export function parseSample(stdout: string, at: Date): { sample: LoadSample; workDirs: string[]; workUse: WorkDirUse[] } | null {
   let load: number[] | null = null;
   let cores = 0;
   let memUsedPct = -1;
   let sshSessions = -1;
   let oomKills = -1;
   const workDirs: string[] = [];
+  const workUse: WorkDirUse[] = [];
   for (const raw of stdout.split("\n")) {
     const line = raw.trim();
     const [key, ...v] = line.split(/\s+/);
@@ -63,12 +64,18 @@ export function parseSample(stdout: string, at: Date): { sample: LoadSample; wor
       memUsedPct = Math.round(Math.min(100, Math.max(0, ((n[0] - n[1]) / n[0]) * 100)));
     } else if (key === "ssh" && Number.isInteger(n[0])) sshSessions = Math.max(0, n[0] - 1); // minus the sampler
     else if (key === "oom" && Number.isInteger(n[0])) oomKills = n[0];
-    else if (key === "work" && v.length) workDirs.push(line.slice(5));
+    else if (key === "work" && v.length) {
+      workDirs.push(v[0]);
+      if (Number.isInteger(n[1]) && n[1] > 0) {
+        workUse.push({ name: v[0], lastUsedAt: new Date(n[1] * 1000).toISOString(), lastUsedBy: v[2] || v[0] });
+      }
+    }
   }
   if (!load || !cores) return null;
   return {
     sample: { at: at.toISOString(), load1: load[0], load5: load[1], load15: load[2], cores, memUsedPct, sshSessions, oomKills },
     workDirs,
+    workUse,
   };
 }
 
@@ -172,6 +179,8 @@ export interface MachineStatus {
   /** SSH sessions running a command or shell at the last sample (other than the sampler; port forwards don't count). */
   sshSessions: number | null;
   sampledAt: string | null;
+  /** Seconds since sampledAt (host_status takes a fresh sample when it is older than 60). */
+  sampleAgeSec: number | null;
   paidUntil: string;
   minutesLeftInPaidHour: number;
   idleMinutes: number;
@@ -179,6 +188,8 @@ export interface MachineStatus {
   agents: string[];
   /** Folders in /work at the last sample (normally one per agent). */
   workDirs: string[];
+  /** Per /work folder: when and by whom it was last used (hatchery-workdir or exec), newest first. */
+  workDirUse: WorkDirUse[];
   upgradeSuggested: boolean;
   upgradeReason?: string;
   suggestedType?: string;
@@ -217,11 +228,13 @@ export function machineStatus(
     oomKills60m: oom,
     sshSessions: last && last.sshSessions >= 0 ? last.sshSessions : null,
     sampledAt: last?.at ?? null,
+    sampleAgeSec: last ? Math.max(0, Math.round((now.getTime() - Date.parse(last.at)) / 1000)) : null,
     paidUntil: paidUntil.toISOString(),
     minutesLeftInPaidHour: round1(minutesLeft),
     idleMinutes: idleMinutes(rec, now),
     agents: activeAgents(rec, now),
     workDirs: rec.workDirs ?? [],
+    workDirUse: [...(rec.workDirUse ?? [])].sort((a, b) => Date.parse(b.lastUsedAt) - Date.parse(a.lastUsedAt)),
     upgradeSuggested: reasons.length > 0,
     ...(reasons.length ? { upgradeReason: reasons.join("; ") } : {}),
     ...(suggestedType ? { suggestedType } : {}),

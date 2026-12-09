@@ -110,7 +110,7 @@ test("socket: machine lifecycle, status codes and drone isolation", async () => 
     assert.equal(r.body.machine.name, name);
     r = await call(sa, "POST", `/machines/${name}/exec`, { run: "run-2", body: { command: "npm test", workdir: "tester" } });
     assert.equal(r.status, 200, r.text);
-    assert.match(k.ssh.calls.at(-1)!.command, /cd '\/work\/tester' \|\| exit 1\n.*\.hatchery-env.*\n.*hatchery-node env.*\nnpm test$/);
+    assert.match(k.ssh.calls.at(-1)!.command, /cd '\/work\/tester' \|\| exit 1\n.*\.hatchery-env.*\nprintf '%s\\n' 'tester' > \.hatchery-used.*\n.*hatchery-node env.*\nnpm test$/);
     r = await call(sa, "POST", `/machines/${name}/exec`, { body: { command: "x", workdir: "../etc" } });
     assert.equal(r.status, 400);
     r = await call(sa, "POST", `/machines/${name}/resize`, { run: "run-1", body: { type: "ccx63", reason: "huge", override: true } });

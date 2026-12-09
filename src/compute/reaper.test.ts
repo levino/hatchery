@@ -199,9 +199,9 @@ test("reaper: a retiring machine goes as soon as it is idle (after a short grace
     k.clock.t = T0 + 10 * MIN;
     const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
     load.current = { ...IDLE, ssh: 1 };
-    assert.deepEqual((await reapAt(k, 12)).actions, [], "an SSH session is still open");
+    assert.deepEqual((await reapAt(k, 11)).actions, [], "an SSH session is still open");
     load.current = IDLE;
-    assert.deepEqual((await reapAt(k, 11)).actions, [], "idle, but within the grace");
+    assert.deepEqual((await reapAt(k, 12)).actions, [], "idle, but within the grace");
     const r = await reapAt(k, 14);
     assert.deepEqual(r.actions.map((a) => [a.name, a.rule, a.done]), [[old.name, "retired", true]]);
     assert.match(r.actions[0].detail, /retiring for 4 min, no SSH session in the last sample/);
@@ -250,7 +250,7 @@ test("reaper sampling: history capped at 24, load at limit -> atLimitMinutes and
     v = k.svc.list(A).machines[0];
     assert.equal(v.atLimitMinutes, 0);
     assert.equal(v.upgradeSuggested, false);
-    for (let i = 11; i <= 40; i++) await reapAt(k, Math.min(i * 5, 111));
+    for (let t = 54; t <= 110; t += 4) await reapAt(k, t);
     assert.equal(k.ledger.machine(m.name)!.samples!.length, 24);
   } finally {
     k.cleanup();
@@ -491,6 +491,63 @@ test("rescue retention: older than rescueRetentionDays, then oldest first down t
     const r = await reap(k.deps);
     assert.equal(r.pruned.length, 1);
     assert.ok(!existsSync(join(dir, "e.bundle")));
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("host_status: samples a machine whose last sample is older than 60 s; sampleAgeSec; close samples replace each other", async () => {
+  const { k, load } = loadKit();
+  try {
+    const m = await machine(k);
+    const samples = () => k.ssh.calls.filter((c) => c.command === SAMPLE_SCRIPT).length;
+    load.current = { load1: 3, load5: 3 };
+    let hs = await k.svc.hostStatus(A);
+    assert.equal(samples(), 1);
+    assert.equal(hs.machines[0].sampleAgeSec, 0);
+    assert.equal(hs.machines[0].load5, 3);
+    k.clock.t += 30_000;
+    hs = await k.svc.hostStatus(A);
+    assert.equal(samples(), 1, "30 s old: no new sample");
+    assert.equal(hs.machines[0].sampleAgeSec, 30);
+    k.clock.t += 31_000;
+    load.current = { load1: 5, load5: 5 };
+    hs = await k.svc.hostStatus(A);
+    assert.equal(samples(), 2);
+    assert.equal(hs.machines[0].load5, 5);
+    assert.equal(k.ledger.machine(m.name)!.samples!.length, 1, "replaced, not appended (spacing < 4 min)");
+    k.clock.t += 5 * MIN;
+    await k.svc.hostStatus(A);
+    assert.equal(k.ledger.machine(m.name)!.samples!.length, 2);
+    // unreachable: the call still answers, with the old sample's age
+    load.current = null;
+    k.clock.t += 2 * MIN;
+    hs = await k.svc.hostStatus(A);
+    assert.equal(hs.machines[0].sampleAgeSec, 120);
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("hatchery-workdir registers its agent: the sample's last use per folder shows up in list (agents, workDirUse)", async () => {
+  const { k, load } = loadKit();
+  try {
+    await machine(k);
+    const used = Math.floor((T0 + 3 * MIN) / 1000);
+    load.current = { ...IDLE, work: [`lead ${used} lead`, `s-1a2b3c ${used + 60} s-1a2b3c`, "old"] };
+    await reapAt(k, 5);
+    const v = k.svc.list(A).machines[0];
+    assert.deepEqual(v.workDirs, ["lead", "s-1a2b3c", "old"]);
+    assert.deepEqual(v.workDirUse, [
+      { name: "s-1a2b3c", lastUsedAt: new Date((used + 60) * 1000).toISOString(), lastUsedBy: "s-1a2b3c" },
+      { name: "lead", lastUsedAt: new Date(used * 1000).toISOString(), lastUsedBy: "lead" },
+    ]);
+    assert.ok(v.agents.includes("s-1a2b3c") && v.agents.includes("lead"), v.agents.join(","));
+    // 20 min later without new use: no longer among the active agents, still in workDirUse
+    await reapAt(k, 25);
+    const w = k.svc.list(A).machines[0];
+    assert.ok(!w.agents.includes("s-1a2b3c"));
+    assert.equal(w.workDirUse.length, 2);
   } finally {
     k.cleanup();
   }

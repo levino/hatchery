@@ -70,6 +70,7 @@ const VANISH_GRACE_MS = 120_000;
 const RESCUE_CONNECT_SEC = 5;
 const RESCUE_TIMEOUT_SEC = 120;
 const SAMPLE_CONNECT_SEC = 5;
+const SAMPLE_MIN_SPACING_MS = 4 * 60_000;
 const SAMPLE_TIMEOUT_SEC = 20;
 
 function runsAlive(deps: ComputeDeps, rec: MachineRecord, now: Date): boolean {
@@ -133,11 +134,26 @@ export async function sampleMachine(deps: ComputeDeps, rec: MachineRecord, now: 
     if (r.exitCode === 0) parsed = parseSample(r.stdout, now);
   } catch {}
   if (!parsed) return false;
-  const { sample, workDirs } = parsed;
+  const { sample, workDirs, workUse } = parsed;
   try {
     deps.ledger.modifyMachine(rec.id, (m) => {
-      m.samples = [...(m.samples ?? []), sample].slice(-SAMPLE_KEEP);
+      // An on-demand sample (host_status) close to the previous one replaces it, so the
+      // history keeps its ~reapInterval spacing (atLimitMinutes, the memory streak).
+      const prev = m.samples ?? [];
+      const last = prev.at(-1);
+      const keep = last && Date.parse(sample.at) - Date.parse(last.at) < SAMPLE_MIN_SPACING_MS ? prev.slice(0, -1) : prev;
+      m.samples = [...keep, sample].slice(-SAMPLE_KEEP);
       m.workDirs = workDirs;
+      m.workDirUse = workUse;
+      // hatchery-workdir (run over ssh from the drone, the host never saw it) registers its agent here.
+      const users = [...(m.users ?? [])];
+      for (const u of workUse) {
+        const run = `workdir:${u.name}`;
+        const i = users.findIndex((x) => x.run === run);
+        if (i < 0) users.push({ run, agent: u.lastUsedBy, at: u.lastUsedAt });
+        else if (Date.parse(users[i].at) < Date.parse(u.lastUsedAt)) users[i] = { run, agent: u.lastUsedBy, at: u.lastUsedAt };
+      }
+      if (workUse.length) m.users = users;
       if (isBusy(sample) && (!m.lastBusyAt || Date.parse(m.lastBusyAt) < now.getTime())) m.lastBusyAt = sample.at;
     });
   } catch (err) {

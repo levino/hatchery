@@ -12,13 +12,14 @@ import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
 import type { MachineTailnet } from "./tailnet.ts";
-import { backgroundScript, BG_LOG_DIR, BG_LOG_DIR_ROOT, workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
+import { backgroundScript, BG_LOG_DIR, BG_LOG_DIR_ROOT, workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE, WORKDIR_USED } from "./cloudinit.ts";
 import { NODE_ENV_SNIPPET } from "./toolchain.ts";
 import { classifyCreateError, labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
 import { machineStatus, type MachineStatus } from "./load.ts";
 import { budgetLeft, checkCreate, clampHours, costSoFar, filterOffers, spentToday } from "./policy.ts";
 import { LABEL, LimitError, RequestError } from "./types.ts";
+import { sampleMachine } from "./reaper.ts";
 import type { ComputeConfig, ComputeProvider, CreateSpec, MachineRecord, Offer, ProviderLimit, ProviderMachine } from "./types.ts";
 import { msg } from "../zerg.ts";
 
@@ -296,6 +297,9 @@ export function markReady(deps: ComputeDeps, rec: MachineRecord): MachineRecord 
 
 // ---------------------------------------------------------------------------
 
+/** host_status samples a machine whose last sample is older than this. */
+const HOST_STATUS_SAMPLE_SEC = 60;
+
 export class ComputeService {
   readonly deps: ComputeDeps;
   readonly cfg: ComputeConfig;
@@ -336,6 +340,13 @@ export class ComputeService {
   }
 
   async hostStatus(drone: string) {
+    // Fresh numbers for the caller: sample this drone's ready machines whose last
+    // sample is older than HOST_STATUS_SAMPLE_SEC (in parallel, failures ignored).
+    const now = this.now();
+    const stale = this.deps.ledger
+      .liveForDrone(drone)
+      .filter((r) => r.readyAt && r.ip && !(r.samples?.length && now.getTime() - Date.parse(r.samples.at(-1)!.at) <= HOST_STATUS_SAMPLE_SEC * 1000));
+    if (stale.length) await Promise.all(stale.map((r) => sampleMachine(this.deps, r, now).catch(() => false)));
     const [load1, load5] = loadavg();
     const cores = cpus().length;
     let diskFreeGb = 0;
@@ -1152,7 +1163,8 @@ export class ComputeService {
       script =
         `if [ ! -f '${dir}/${WORKDIR_ENV}' ] && command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
         `elif [ ! -d '${dir}' ]; then mkdir -p '${dir}' || exit 1; fi\ncd '${dir}' || exit 1\n` +
-        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n${NODE_ENV_SNIPPET}\n${script}`;
+        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n` +
+        `printf '%s\\n' '${workdir}' > ${WORKDIR_USED} 2>/dev/null || true\n${NODE_ENV_SNIPPET}\n${script}`;
     }
     this.use(rec.id, run, typeof workdir === "string" ? workdir : undefined);
     try {

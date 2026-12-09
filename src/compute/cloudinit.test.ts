@@ -226,7 +226,9 @@ describe("hatchery-workdir", () => {
     rmSync(join(d, "keep"));
     git(drone, "push", "-q", "--no-verify", d, "HEAD:refs/heads/main");
     assert.equal(readFileSync(join(d, "f"), "utf8"), "1");
-    // .hatchery-env is git-excluded: the checkout stays clean
+    // registers the folder's agent for the sampler
+    assert.equal(readFileSync(join(d, ".hatchery-used"), "utf8"), "lead\n");
+    // .hatchery-env and .hatchery-used are git-excluded: the checkout stays clean
     assert.equal(git(d, "status", "--porcelain"), "");
   });
 
