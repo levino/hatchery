@@ -34,6 +34,8 @@ import type { ReapReport } from "./compute/reaper.ts";
 import { registerEnvCommands } from "./env/env.ts";
 import { envName, listProjects, PROJECT_RE } from "./env/project.ts";
 import { aclSnippet, loadTailnetConfig } from "./compute/tailnet.ts";
+import { listDroneDevices, parseDeviceKind, readDroneDevices } from "./devices/ios.ts";
+import type { DevicesResult } from "./devices/management.ts";
 
 /** Resolve a CLI argument to the drone name, handling local paths, org/repo, and host/org/repo. */
 function resolveDroneName(repo: string): string {
@@ -410,6 +412,57 @@ repoCmd
     }
     await managementRequest(config.socketDir, name, next, target);
     console.log(msg.repoDisconnected);
+  });
+
+// --- devices: iOS simulator VM per drone, opt-in (docs/devices.mdx) ---
+
+const devicesCmd = program.command("devices").description("Devices a drone may use (ios: the iOS simulator VM)");
+
+async function devicesSet(repo: string, device: string, enabled: boolean): Promise<void> {
+  const kind = parseDeviceKind(device);
+  const name = resolveDroneName(repo);
+  const r = await managementCall<DevicesResult>(loadConfig().socketDir, "POST", "/devices", { drone: name, device: kind, enabled });
+  if (enabled) {
+    console.log(`${kind} enabled for ${name}.`);
+    if (!r.configured) console.log("  Note: devices.ios is not enabled in config.json; the drone gets devices.sock once it is (docs/devices.mdx).");
+    else if (r.socket) console.log("  devices.sock is up; in the drone: hatchery-sim status");
+    else console.log("  The drone is not running; it gets devices.sock when it starts.");
+  } else {
+    console.log(`${kind} disabled for ${name}; its devices.sock is gone.`);
+  }
+}
+
+devicesCmd
+  .command("enable")
+  .argument("<drone>", "Drone (org/repo, path) or environment (project name)")
+  .argument("<device>", "ios")
+  .description("Let a drone use a device (creates its devices.sock)")
+  .action((repo: string, device: string) => devicesSet(repo, device, true));
+
+devicesCmd
+  .command("disable")
+  .argument("<drone>", "Drone (org/repo, path) or environment (project name)")
+  .argument("<device>", "ios")
+  .description("Take a device away from a drone (removes its devices.sock)")
+  .action((repo: string, device: string) => devicesSet(repo, device, false));
+
+devicesCmd
+  .command("list")
+  .argument("[drone]", "Drone (org/repo, path) or environment; default: all")
+  .argument("[device]", "ios (accepted for symmetry; ios is the only device)")
+  .description("Show which drones may use which devices")
+  .action((repo?: string, device?: string) => {
+    if (device) parseDeviceKind(device);
+    const socketDir = loadConfig().socketDir;
+    if (repo) {
+      const name = resolveDroneName(repo);
+      const d = readDroneDevices(socketDir, name);
+      console.log(`${name}: ${d.length ? d.join(", ") : "none"}`);
+      return;
+    }
+    const all = listDroneDevices(socketDir);
+    if (all.length === 0) console.log("No drone has devices enabled.");
+    for (const e of all) console.log(`${e.drone}: ${e.devices.join(", ")}`);
   });
 
 // --- compute: disposable worker machines (docs/compute.mdx) ---

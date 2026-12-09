@@ -93,7 +93,7 @@ describe("hatchery-sim", () => {
     assert.match(bad.err, /could not create device .*Invalid device type/);
   });
 
-  test("without HATCHERY_DRONE it refuses (only reachable through a drone key)", () => {
+  test("without HATCHERY_DRONE it refuses (only reachable through hatchery-sim-shell)", () => {
     const r = sim(["boot"], { HATCHERY_DRONE: "" });
     assert.equal(r.code, 1);
     assert.match(r.err, /HATCHERY_DRONE is not set/);
@@ -221,42 +221,91 @@ describe("hatchery-sim", () => {
   });
 });
 
-describe("hatchery-sim-shell (forced command)", () => {
+describe("hatchery-sim-shell (forced command of the host key)", () => {
   beforeEach(() => setup());
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  const run = (args: string[], cmd: string | undefined) => {
-    const e: NodeJS.ProcessEnv = { ...env, HATCHERY_DRONE: "", SHELL: "/bin/sh" };
+  const enc = (a: string) => "x" + Buffer.from(a, "utf8").toString("base64");
+  const run = (cmd: string | undefined, args: string[] = [], extra: Record<string, string> = {}) => {
+    const e: NodeJS.ProcessEnv = { ...env, HATCHERY_DRONE: "", HATCHERY_SIM_BIN: SIM, HATCHERY_SIM_PATH: env.PATH!, ...extra };
     if (cmd === undefined) delete e.SSH_ORIGINAL_COMMAND;
     else e.SSH_ORIGINAL_COMMAND = cmd;
-    const r = spawnSync("sh", [SHELL, ...args], { env: e, encoding: "utf8" });
-    return { code: r.status, out: r.stdout, err: r.stderr };
+    const r = spawnSync("sh", [SHELL, ...args], { env: e });
+    return { code: r.status, out: r.stdout.toString("utf8"), bin: r.stdout, err: r.stderr.toString("utf8") };
   };
+  const runSim = (drone: string, ...args: string[]) => run(["run", drone, ...args.map(enc)].join(" "));
 
-  test("runs the drone's command with HATCHERY_DRONE set and /usr/local/bin on PATH; logs it", () => {
-    const r = run(["hatchery-org-app"], 'echo "$HATCHERY_DRONE"; echo "$PATH" | cut -d: -f1');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(r.out, "hatchery-org-app\n/usr/local/bin\n");
+  test("run: hatchery-sim for the drone the host named; decoded arguments; logged", () => {
+    const d = runSim("hatchery-org-app", "device");
+    assert.equal(d.code, 0, d.err);
+    assert.match(d.out, /^[0-9A-F-]{36}\n$/);
+    assert.deepEqual(devices().map((x) => x.name), ["org-app"]);
+    const o = runSim("hatchery-org-app", "open", "http://hatchery-org-app.levinkeller.local:3000/?a=1&b=two words", "--shot", "-");
+    assert.equal(o.code, 0, o.err);
+    assert.equal(o.out, `PNG ${d.out.trim()} http://hatchery-org-app.levinkeller.local:3000/?a=1&b=two words\n`);
     const log = readFileSync(join(dir, "state/access.log"), "utf8");
-    assert.match(log, /^\d{4}-\d\d-\d\dT\S+Z hatchery-org-app echo "\$HATCHERY_DRONE"; echo/);
+    assert.match(log, /^\d{4}-\d\d-\d\dT\S+Z hatchery-org-app hatchery-sim device\n/);
+    assert.match(log, /hatchery-org-app hatchery-sim open http:\/\/hatchery-org-app\.levinkeller\.local:3000\/\?a=1&b=two words --shot -\n/);
   });
 
-  test("exit status and binary stdout pass through", () => {
-    const r = spawnSync("sh", [SHELL, "hatchery-org-app"], {
-      env: { ...env, SHELL: "/bin/sh", SSH_ORIGINAL_COMMAND: "printf '\\211PNG\\r\\n\\032\\n'; exit 3" },
-    });
-    assert.equal(r.status, 3);
-    assert.deepEqual([...r.stdout], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  });
-
-  test("no command: a hint, exit 1; bad drone names refused", () => {
-    const r = run(["hatchery-org-app"], undefined);
-    assert.equal(r.code, 1);
-    assert.match(r.err, /No interactive shell here/);
-    for (const bad of ["", "-x", "a b", "A$(id)", "a;b"]) {
-      const b = run([bad], "echo hi");
-      assert.equal(b.code, 1, bad);
-      assert.equal(b.out, "", bad);
+  test("shell metacharacters in arguments are data, never code", () => {
+    const marker = join(dir, "pwned");
+    for (const evil of [`$(touch ${marker})`, `\`touch ${marker}\``, `; touch ${marker}`, `' ; touch ${marker} ; '`, "*", "\nnewline\n"]) {
+      const r = runSim("hatchery-org-app", "open", evil, "--wait", "0");
+      assert.equal(r.code, 0, r.err);
+      assert.equal(r.out, `opened ${evil} on org-app\n`);
     }
+    assert.equal(existsSync(marker), false);
+  });
+
+  test("binary stdout and exit status pass through", () => {
+    const s = run(["run", "hatchery-org-app", enc("open"), enc("http://x/"), enc("--shot"), enc("-"), enc("--wait"), enc("0")].join(" "), [], { FAKE_SHOT_BINARY: "1" });
+    assert.equal(s.code, 0, s.err);
+    assert.deepEqual([...s.bin.subarray(0, 9)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+    const bad = runSim("hatchery-org-app", "record", "frobnicate");
+    assert.equal(bad.code, 1);
+    assert.match(bad.err, /usage: hatchery-sim record/);
+  });
+
+  test("reap; anything else refused, including arbitrary commands", () => {
+    assert.equal(run("reap").code, 0);
+    for (const cmd of [undefined, "", "id", "sync", "list", "xcrun simctl list", "run hatchery-org-app id", "reap now"]) {
+      const r = run(cmd);
+      assert.equal(r.code, 2, String(cmd));
+      assert.equal(r.out, "", String(cmd));
+    }
+  });
+
+  test("only allowed subcommands; reap and unknown ones refused for drones", () => {
+    for (const sub of ["reap", "xcrun", "sh", "--help"]) {
+      const r = runSim("hatchery-org-app", sub);
+      assert.equal(r.code, 2, sub);
+      assert.match(r.err, /unknown subcommand/, sub);
+    }
+    assert.match(runSim("hatchery-org-app", "help").out, /usage: hatchery-sim/);
+  });
+
+  test("bad drone names and bad encodings refused", () => {
+    for (const bad of ["", "-x", "A", "a$b", "a/b", "a;b", "x".repeat(101)]) {
+      const r = run(`run ${bad} ${enc("status")}`);
+      assert.equal(r.code, 2, bad);
+      assert.equal(r.out, "", bad);
+    }
+    for (const w of ["status", "x$(id)", "xc3RhdHVz;id", "x*"]) {
+      const r = run(`run hatchery-org-app ${w}`);
+      assert.equal(r.code, 2, w);
+      assert.match(r.err, /bad argument encoding/, w);
+    }
+    assert.match(run(`run hatchery-org-app`).err, /no subcommand/);
+    assert.match(run(["run hatchery-org-app", ...Array(33).fill(enc("a"))].join(" ")).err, /too many arguments/);
+  });
+
+  test("a per-drone key line of the old design (drone name as argument) no longer works", () => {
+    const r = run(`run hatchery-org-app ${enc("status")}`, ["hatchery-org-app"]);
+    assert.equal(r.code, 2);
+    assert.match(r.err, /old per-drone setup/);
+    const old = run("hatchery-sim status", ["hatchery-org-app"]);
+    assert.equal(old.code, 2);
+    assert.equal(old.out, "");
   });
 });

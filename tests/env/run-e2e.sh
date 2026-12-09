@@ -80,7 +80,7 @@ cat > "$TMP/cfg/config.json" <<'EOF'
   "compute": {
     "tailnet": { "enabled": true, "headscaleUrl": "http://hs:8080", "user": "hatchery", "admins": ["hatchery@"] }
   },
-  "devices": { "ios": { "enabled": true, "host": "192.0.2.1", "user": "sim", "hostAlias": "ios-dev" } }
+  "devices": { "ios": { "enabled": true, "host": "192.0.2.1", "user": "sim" } }
 }
 EOF
 docker run --rm -v "$REPO":/app -v "$TMP/cfg":/cfg -w /cfg -e HOME=/tmp \
@@ -109,6 +109,8 @@ COMMON_ENV=(
 )
 MOUNTS=(-v /var/run/docker.sock:/var/run/docker.sock -v "$REPO":/app -v "$TMP/cfg":/cfg -v "$TMP":"$TMP")
 mkdir -p "$SOCKDIR"
+# Left over from the per-drone-key design (1.16): the service deletes it at start.
+mkdir -p "$SOCKDIR/hatchery-env-e2e/devices" && echo old > "$SOCKDIR/hatchery-env-e2e/devices/ios_ed25519"
 docker run -d --name "$P-creds" --network "$P" "${MOUNTS[@]}" "${COMMON_ENV[@]}" -w /cfg "$NODE_IMG" \
   node --experimental-strip-types /app/src/creds-service.ts >/dev/null
 for i in $(seq 1 30); do [ -S "$SOCKDIR/_management.sock" ] && break; sleep 0.5; done
@@ -136,11 +138,16 @@ check "CLAUDE.md for agents" "docker exec -u node $ENV_C grep -q 'Do not install
 check "hatchery-compute skill installed" "docker exec -u node $ENV_C test -f /workspaces/worktrees/.claude/skills/hatchery-compute/SKILL.md"
 check "hatchery-compute MCP registered (user scope)" "docker exec -u node $ENV_C sh -c 'grep -q hatchery-compute-mcp /workspaces/worktrees/.claude/.claude.json'"
 check "env CLAUDE_CONFIG_DIR in ssh/login shells" "docker exec -u node $ENV_C bash -lc 'test \"\$CLAUDE_CONFIG_DIR\" = /workspaces/worktrees/.claude'"
-# devices.ios: the VM (192.0.2.1, TEST-NET) is unreachable and there is no management key,
-# so the sync fails; the env side must be ready regardless.
-check "devices.ios: key for the env, owned by node, 0600" "for i in \$(seq 1 20); do docker exec -u node $ENV_C sh -c 'test -O /var/run/hatchery-sockets/devices/ios_ed25519 && [ \$(stat -c %a /var/run/hatchery-sockets/devices/ios_ed25519) = 600 ]' && exit 0; sleep 0.5; done; false"
-check "devices.ios: ssh ios-dev resolves to the VM with that key (system include)" "docker exec -u node $ENV_C ssh -G ios-dev | grep -qx 'hostname 192.0.2.1' && docker exec -u node $ENV_C ssh -G ios-dev | grep -qx 'identityfile /var/run/hatchery-sockets/devices/ios_ed25519'"
-check "devices.ios: post-start put the Include into node's ~/.ssh/config" "docker exec -u node $ENV_C sh -c 'head -1 ~/.ssh/config' | grep -qx 'Include /var/run/hatchery-sockets/devices/ssh_config'"
+# devices.ios: opt-in per env; the VM (192.0.2.1, TEST-NET) is unreachable and there is no
+# host key, so a call is refused by the host, but the path drone → socket → host is real.
+check "devices.ios: the old per-drone key dir was removed at service start" "[ ! -e $SOCKDIR/hatchery-env-e2e/devices ]"
+check "devices.ios: no devices.sock before enable; hatchery-sim says so (exit 69)" "[ ! -e $SOCKDIR/hatchery-env-e2e/devices.sock ] && docker exec -u node $ENV_C sh -c 'hatchery-sim status 2>&1; echo exit=\$?' | tr '\\n' ' ' | grep -q 'not enabled for this drone.*exit=69'"
+check "devices.ios: no ssh_config include, no ios-dev alias" "docker exec $ENV_C sh -c '[ ! -e /etc/ssh/ssh_config.d/hatchery-devices.conf ] && [ ! -e /usr/local/bin/hatchery-devices-setup ]'"
+check "devices enable e2e ios" "cli devices enable e2e ios | grep -q 'ios enabled for hatchery-env-e2e' && grep -q '\"ios\":true' $SOCKDIR/hatchery-env-e2e.devices.json"
+check "devices.ios: devices.sock in the env; the host refuses without its key (exit 69)" "for i in \$(seq 1 20); do [ -S $SOCKDIR/hatchery-env-e2e/devices.sock ] && break; sleep 0.5; done; docker exec -u node $ENV_C sh -c 'hatchery-sim status 2>&1; echo exit=\$?' | tr '\\n' ' ' | grep -q 'host key .* is missing.*exit=69'"
+check "devices list" "cli devices list | grep -qx 'hatchery-env-e2e: ios'"
+check "devices disable e2e ios removes the socket" "cli devices disable e2e ios >/dev/null && [ ! -e $SOCKDIR/hatchery-env-e2e/devices.sock ] && [ ! -e $SOCKDIR/hatchery-env-e2e.devices.json ]"
+cli devices enable e2e ios >/dev/null
 check "env: local git/gh token through creds.sock" "docker exec -u node $ENV_C sh -c 'hatchery-token repo=e2e-org/allowed | grep -q ^ghs_e2e'"
 check "env: scope enforced locally (403)" "docker exec -u node $ENV_C sh -c 'hatchery-token repo=other-org/x 2>&1 | grep -q \"HTTP 403\"'"
 
@@ -215,12 +222,13 @@ cli env stop e2e >/dev/null
 check "stopped" "[ \"\$(docker inspect -f '{{.State.Running}}' $ENV_C)\" = false ]"
 check "creds sockets gone while stopped" "for i in 1 2 3 4 5 6; do [ -S $SOCKDIR/hatchery-env-e2e/creds.sock ] || exit 0; sleep 0.5; done; false"
 cli env start e2e >/dev/null
+check "devices.ios: devices.sock back after stop/start" "for i in \$(seq 1 20); do [ -S $SOCKDIR/hatchery-env-e2e/devices.sock ] && exit 0; sleep 0.5; done; false"
 check "started again, sockets back" "for i in \$(seq 1 20); do [ -S $SOCKDIR/hatchery-env-e2e/creds-forward.sock ] && exit 0; sleep 0.5; done; false"
 check "repo connect by project name" "cli repo connect e2e e2e-org/third >/dev/null && grep -q e2e-org/third $SOCKDIR/hatchery-env-e2e.repos.json"
 check "still in the tailnet after restart (state in the socket dir)" "for i in \$(seq 1 20); do docker exec $ENV_C sh -c 'tailscale status --json | grep -q \"\\\"BackendState\\\": \\\"Running\\\"\"' && exit 0; sleep 0.5; done; false"
 cli env rm e2e >/dev/null
 check "rm removes the container, keeps the project" "[ -z \"\$(docker ps -aq --filter label=hatchery.drone=hatchery-env-e2e)\" ] && [ -f $HOMEDIR/.hatchery/projects/e2e/projekt.md ]"
-check "devices.ios: the env's key is deleted on rm" "for i in \$(seq 1 20); do [ -e $SOCKDIR/hatchery-env-e2e/devices ] || exit 0; sleep 0.5; done; false"
+check "devices.ios: the opt-in stays after rm (outside the mount)" "[ -f $SOCKDIR/hatchery-env-e2e.devices.json ]"
 
 echo
 if [ "$FAILS" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $FAILS check(s) failed"; docker logs "$P-creds" 2>&1 | tail -20; exit 1; fi

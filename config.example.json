@@ -43,7 +43,8 @@
       "enabled": true,
       "host": "100.64.0.15",
       "user": "sim",
-      "hostAlias": "ios-dev"
+      "maxConcurrent": 4,
+      "callTimeoutSec": 1800
     }
   }
 }

@@ -71,7 +71,8 @@ case "${1:-}" in
     [ "$(cut -d'|' -f1 "$D/devices/$2")" = Booted ] || { echo "device not booted" >&2; exit 149; }
     case "$3" in
       screenshot)
-        printf 'PNG %s %s\n' "$2" "$(cat "$D/url-$2" 2>/dev/null)" > "$4"
+        # FAKE_SHOT_BINARY=1: start with the real PNG signature (binary-safety tests).
+        { [ -n "${FAKE_SHOT_BINARY:-}" ] && printf '\211PNG\r\n\032\n\000'; printf 'PNG %s %s\n' "$2" "$(cat "$D/url-$2" 2>/dev/null)"; } > "$4"
         echo "Wrote screenshot to: $4" >&2
         ;;
       recordVideo)

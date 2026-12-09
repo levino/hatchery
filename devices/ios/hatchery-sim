@@ -1,13 +1,15 @@
 #!/bin/sh
 # hatchery-sim: iOS simulators for hatchery drones, on the macOS VM.
 #
-# Runs as the VM user `sim`, normally through the forced command of a drone's
-# key (hatchery-sim-shell sets HATCHERY_DRONE). Each drone gets its own
+# Runs as the VM user `sim`, through hatchery-sim-shell, the forced command of
+# the hatchery host's key; the host sets the drone (HATCHERY_DRONE) from the
+# devices.sock the drone called. In a drone, `hatchery-sim ...` is the client
+# that forwards to that socket. Each drone gets its own
 # device(s), named after the drone; parallel agents of one drone queue on a
 # per-device lock; at most HATCHERY_SIM_MAX_BOOTED devices run at once (the VM
 # has 6 cores / 16 GB), a boot beyond that waits; devices idle for
 # HATCHERY_SIM_IDLE_MIN minutes are shut down (`reap`, run by launchd, by the
-# hatchery host's periodic sync and opportunistically by every call).
+# hatchery host every 10 min and opportunistically by every call).
 #
 # POSIX sh on purpose: macOS has no flock(1), and the same script runs in the
 # Linux test container against a fake xcrun. Locks are mkdir directories with
@@ -48,7 +50,7 @@ usage: hatchery-sim <command> [--model "iPhone 17"]
                       open the URL in Safari; with --shot also take a
                       screenshot after SEC seconds (default 3), atomically
   shot [FILE|-]       screenshot (PNG); prints the path, or writes the PNG
-                      to stdout with "-":  ssh ios-dev hatchery-sim shot - > x.png
+                      to stdout with "-":  hatchery-sim shot - > x.png
   record start [FILE] start a screen recording (.mov)
   record stop [-]     stop it; prints the path, or the video on stdout with "-"
   shutdown            shut the device down
@@ -91,7 +93,7 @@ state_of() { sim_list | awk -F '\t' -v u="$1" '$1 == u { print $2; exit }'; }
 # --- naming ------------------------------------------------------------------
 
 drone() {
-  [ -n "${HATCHERY_DRONE:-}" ] || die "HATCHERY_DRONE is not set (call me through ssh with a drone key, e.g. ssh ios-dev hatchery-sim ...)"
+  [ -n "${HATCHERY_DRONE:-}" ] || die "HATCHERY_DRONE is not set (drones call me through their devices.sock: hatchery-sim ... in the drone)"
   printf '%s' "$HATCHERY_DRONE"
 }
 

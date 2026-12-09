@@ -17,7 +17,9 @@ import { reap, type ReapReport } from "./compute/reaper.ts";
 import { computeAdmin, handleComputeManagement } from "./compute/management.ts";
 import { RequestError } from "./compute/types.ts";
 import { JsonLineDecoder } from "./json-lines.ts";
-import { IosDevices, loadDevicesConfig } from "./devices/ios.ts";
+import { IosSim, isDeviceEnabled, loadDevicesConfig, removeLegacyDeviceDirs } from "./devices/ios.ts";
+import { DevicesSocketManager } from "./devices/socket.ts";
+import { handleDevicesManagement, type DevicesAdmin } from "./devices/management.ts";
 
 const config = loadConfig();
 
@@ -43,17 +45,31 @@ if (compute) {
   console.log(`Compute enabled: host ${computeCfg!.hostId}, ${computeCfg!.location}`);
 }
 
-// --- devices.ios (optional, docs/devices.mdx): per-drone keys for the iOS simulator VM ---
+// --- devices.ios (optional, docs/devices.mdx): devices.sock for opted-in drones ---
+// The per-drone VM keys of 1.16 are gone: delete what is left of them.
+for (const d of removeLegacyDeviceDirs(config.socketDir)) console.log(`[devices.ios] removed the old per-drone key dir [${d}]`);
 const iosCfg = loadDevicesConfig(config.devices, config.socketDir).ios;
-const ios = iosCfg?.enabled
-  ? new IosDevices({
-      cfg: iosCfg,
-      socketDir: config.socketDir,
-      // Every existing drone/env, running or not: a stopped drone keeps its key.
-      listDrones: async () => (await listDrones(docker)).map((d) => d.name).filter(Boolean),
-    })
-  : null;
-if (ios) console.log(`devices.ios enabled: ${iosCfg!.user}@${iosCfg!.host} as "${iosCfg!.hostAlias}"`);
+const ios = iosCfg?.enabled ? new IosSim({ cfg: iosCfg, socketDir: config.socketDir }) : null;
+const dm = ios ? new DevicesSocketManager({ socketDir: config.socketDir, ios }) : null;
+if (ios) {
+  console.log(`devices.ios enabled: ${iosCfg!.user}@${iosCfg!.host}, ${iosCfg!.maxConcurrent} calls per drone, timeout ${iosCfg!.callTimeoutSec} s`);
+  const problem = ios.unavailable();
+  if (problem) console.error(`[devices.ios] ${problem}`);
+}
+/** devices.sock only for drones that opted in (hatchery devices enable <drone> ios). */
+function ensureDevicesSocket(drone: string) {
+  if (!dm) return;
+  if (isDeviceEnabled(config.socketDir, drone, "ios")) dm.createSocket(drone);
+  else dm.removeSocket(drone);
+}
+const devicesAdmin: DevicesAdmin = {
+  socketDir: config.socketDir,
+  sockets: dm,
+  droneState: async (drone) => {
+    const d = (await listDrones(docker)).find((x) => x.name === drone);
+    return d ? (d.state === "running" ? "running" : "stopped") : null;
+  },
+};
 
 let reaping = false;
 /** One reap at a time, whether from the timer or from `hatchery compute reap`. */
@@ -111,14 +127,12 @@ async function recover() {
       console.error(`Recovery failed [${d.name}]:`, err instanceof Error ? err.message : err);
     }
   }
-  // Keys for every existing drone (also stopped ones), then one sync with the VM.
-  ios?.requestSync(0);
 }
 
 function recoverDrone(d: Drone) {
   if (d.state === "running" && d.repo) {
     cm?.createSocket(d.name);
-    void ios?.onStart(d.name);
+    ensureDevicesSocket(d.name);
     const info = readRepoInfo(config.socketDir, d.name);
     if (info && info.provider === "forgejo" && info.host) {
       const forgejoHost = config.forgejo[info.host];
@@ -141,6 +155,7 @@ function recoverDrone(d: Drone) {
     sm.removeSocket(d.name);
     pm.removeProxy(d.name);
     cm?.removeSocket(d.name);
+    dm?.removeSocket(d.name);
   }
 }
 
@@ -154,7 +169,7 @@ function onDockerEvent(raw: unknown) {
     if (event.Action === "start") {
       const repo = event.Actor!.Attributes![LABEL_REPO] ?? "";
       cm?.createSocket(droneName);
-      void ios?.onStart(droneName);
+      ensureDevicesSocket(droneName);
       const info = readRepoInfo(config.socketDir, droneName);
 
       if (info && info.provider === "forgejo" && info.host) {
@@ -175,9 +190,7 @@ function onDockerEvent(raw: unknown) {
       sm.removeSocket(droneName);
       pm.removeProxy(droneName);
       cm?.removeSocket(droneName);
-    } else if (event.Action === "destroy") {
-      // slay / env rm: the drone's line leaves the VM's authorized_keys.
-      ios?.onDestroy(droneName);
+      dm?.removeSocket(droneName);
     }
   } catch (err) {
     console.error(`Docker event ${event.Action} [${droneName}] not handled:`, err instanceof Error ? err.message : err);
@@ -253,6 +266,7 @@ function startManagementSocket() {
 
   const server = createServer(async (req, res) => {
     if (await handleComputeManagement(admin, req, res)) return;
+    if (await handleDevicesManagement(devicesAdmin, req, res)) return;
     if (req.method === "POST" && req.url === "/update") {
       let body = "";
       req.on("data", (chunk: Buffer) => { body += chunk.toString(); });
@@ -324,6 +338,7 @@ process.on("SIGINT", () => {
   sm.shutdown();
   pm.shutdown();
   cm?.shutdown();
+  dm?.shutdown();
   ios?.stop();
   mgmtServer?.close();
   process.exit(0);
@@ -332,6 +347,8 @@ process.on("SIGTERM", () => {
   sm.shutdown();
   pm.shutdown();
   cm?.shutdown();
+  dm?.shutdown();
+  ios?.stop();
   mgmtServer?.close();
   process.exit(0);
 });

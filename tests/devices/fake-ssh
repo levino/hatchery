@@ -1,0 +1,16 @@
+#!/bin/sh
+# Plays `ssh` in tests: skips the options up to "--" and the host, then runs
+# the forced command ($FAKE_SSH_FORCED, normally devices/ios/hatchery-sim-shell)
+# with SSH_ORIGINAL_COMMAND = the remaining words joined by spaces, as sshd does.
+#   FAKE_SSH_LOG=file   append each remote command line
+#   FAKE_SSH_EXIT=n     fail like an unreachable host (exit n, message on stderr)
+while [ $# -gt 0 ]; do a=$1; shift; [ "$a" = "--" ] && break; done
+shift # host
+[ -n "${FAKE_SSH_LOG:-}" ] && printf '%s\n' "$*" >> "$FAKE_SSH_LOG"
+if [ -n "${FAKE_SSH_EXIT:-}" ]; then
+  echo "ssh: connect to host vm port 22: Connection refused" >&2
+  exit "$FAKE_SSH_EXIT"
+fi
+SSH_ORIGINAL_COMMAND="$*"
+export SSH_ORIGINAL_COMMAND
+exec sh "${FAKE_SSH_FORCED:?}"

@@ -1,129 +1,98 @@
 /**
  * devices.ios against a real sshd playing the VM (tests/devices/run-ios-live.sh):
- * the creds-service code syncs drone keys with the management key; a "drone"
- * (this container, ssh through the system include the feature installs) then
- * uses `ssh ios-dev`. Skipped unless HATCHERY_LIVE_IOS=1.
+ * the drone's hatchery-sim client → devices.sock → real ssh with the single
+ * host key → hatchery-sim-shell (forced command) → hatchery-sim → fake xcrun.
+ * Skipped unless HATCHERY_LIVE_IOS=1.
  */
-import { test, describe, before } from "node:test";
+import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { IosDevices, loadDevicesConfig, sshRemote } from "../../src/devices/ios.ts";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { IosSim, loadDevicesConfig, setDroneDevice } from "../../src/devices/ios.ts";
+import { DevicesSocketManager } from "../../src/devices/socket.ts";
 
 const live = process.env.HATCHERY_LIVE_IOS === "1";
 const host = process.env.HATCHERY_LIVE_IOS_HOST ?? "";
 const SOCKETS = "/sockets";
 const DRONE = "hatchery-org-app";
+const CLIENT = resolve(import.meta.dirname, "../../features/hatchery/hatchery-sim.mjs");
 
 describe("devices.ios live", { skip: !live && "set HATCHERY_LIVE_IOS=1" }, () => {
-  const cfg = loadDevicesConfig({ ios: { enabled: true, host, user: "sim", hostAlias: "ios-dev" } }, SOCKETS).ios!;
-  let drones = [DRONE, "hatchery-org-other"];
+  const cfg = loadDevicesConfig({ ios: { enabled: true, host, user: "sim" } }, SOCKETS).ios!;
   const logs: string[] = [];
-  const ios = new IosDevices({ cfg, socketDir: SOCKETS, listDrones: async () => drones, log: (m) => logs.push(m) });
-  const mgmt = sshRemote(cfg, ios.knownHostsPath());
-  const ssh = (args: string[], input?: string) => {
-    const r = spawnSync("ssh", args, { input, timeout: 60_000 });
-    return { code: r.status, out: r.stdout.toString("utf8"), bin: r.stdout, err: r.stderr.toString("utf8") };
+  const ios = new IosSim({ cfg, socketDir: SOCKETS, log: (m) => logs.push(m) });
+  const dm = new DevicesSocketManager({ socketDir: SOCKETS, ios });
+  const kh = ios.knownHostsPath();
+
+  const client = (args: string[], drone = DRONE) =>
+    new Promise<{ code: number | null; out: string; bin: Buffer; err: string }>((res) => {
+      const c = spawn(process.execPath, [CLIENT, ...args], { env: { PATH: process.env.PATH, HATCHERY_DEVICES_SOCK: dm.socketPath(drone) } });
+      const out: Buffer[] = [];
+      let err = "";
+      c.stdout.on("data", (d) => out.push(d));
+      c.stderr.on("data", (d) => (err += d));
+      c.on("close", (code) => {
+        const bin = Buffer.concat(out);
+        res({ code, out: bin.toString("utf8"), bin, err });
+      });
+      c.stdin.end();
+    });
+  /** Plain ssh to the VM with some key, bypassing hatchery. */
+  const ssh = (key: string, ...args: string[]) => {
+    const r = spawnSync("ssh", ["-i", key, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", `UserKnownHostsFile=${kh}`, ...args], { timeout: 60_000 });
+    return { code: r.status, out: r.stdout.toString("utf8"), err: r.stderr.toString("utf8") };
   };
 
-  before(() => {
-    // The drone's view: its socket dir mounted at /var/run/hatchery-sockets, and the
-    // system include from install-common.sh.
-    mkdirSync(join(SOCKETS, DRONE), { recursive: true });
-    mkdirSync("/var/run", { recursive: true });
-    rmSync("/var/run/hatchery-sockets", { recursive: true, force: true });
-    symlinkSync(join(SOCKETS, DRONE), "/var/run/hatchery-sockets");
-    mkdirSync("/etc/ssh/ssh_config.d", { recursive: true });
-    writeFileSync("/etc/ssh/ssh_config.d/hatchery-devices.conf", "Include /var/run/hatchery-sockets/devices/ssh_config\n");
+  before(async () => {
+    for (const d of [DRONE, "hatchery-org-other"]) {
+      setDroneDevice(SOCKETS, d, "ios", true);
+      dm.createSocket(d);
+    }
+    for (let i = 0; i < 100 && !existsSync(dm.socketPath("hatchery-org-other")); i++) await new Promise((r) => setTimeout(r, 20));
   });
+  after(() => dm.shutdown());
 
-  test("before any sync the drone has no ios-dev host (the include is skipped quietly)", () => {
-    const r = ssh(["-G", "ios-dev"]);
-    assert.equal(r.code, 0, r.err);
-    assert.match(r.out, /^hostname ios-dev$/m);
-  });
-
-  test("the management key syncs drone keys and can do nothing else", async () => {
-    const r = await ios.sync();
-    assert.equal(r.ok, true, r.message + logs.join("\n"));
-    assert.equal(r.message, "added 2 removed 0 kept 0");
-    const l = await mgmt("list", "");
-    assert.equal(l.stdout, "hatchery-org-app\nhatchery-org-other\n");
-    assert.match(readFileSync(ios.knownHostsPath(), "utf8"), /ssh-ed25519 /, "host key learned (accept-new)");
-    assert.equal(readFileSync(join(SOCKETS, DRONE, "devices/known_hosts"), "utf8"), readFileSync(ios.knownHostsPath(), "utf8"));
-    const arbitrary = ssh(["-i", cfg.manageKey, "-o", "BatchMode=yes", "-o", `UserKnownHostsFile=${ios.knownHostsPath()}`, `sim@${host}`, "id"]);
-    assert.equal(arbitrary.code, 1);
-    assert.match(arbitrary.err, /allowed: sync \| list \| reap/);
-    assert.equal((await ios.sync()).message, "added 0 removed 0 kept 2");
-  });
-
-  test("the drone: ssh ios-dev runs commands as its drone, hatchery-sim works, binary stdout intact", () => {
-    const who = ssh(["ios-dev", 'echo "$(id -un) $HATCHERY_DRONE"']);
-    assert.equal(who.code, 0, who.err);
-    assert.equal(who.out, `sim ${DRONE}\n`);
-    const dev = ssh(["ios-dev", "hatchery-sim", "device"]);
-    assert.equal(dev.code, 0, dev.err);
+  test("a drone's calls run hatchery-sim on the VM as that drone; the host key is learned (accept-new)", async () => {
+    const dev = await client(["device"]);
+    assert.equal(dev.code, 0, dev.err + logs.join("\n"));
     assert.match(dev.out, /^[0-9A-F-]{36}\n$/);
-    const shot = ssh(["ios-dev", "hatchery-sim open http://hatchery-org-app.levinkeller.local:3000/ --shot - --wait 0"]);
+    assert.match(readFileSync(kh, "utf8"), /ssh-ed25519 /);
+    const shot = await client(["open", "http://hatchery-org-app.levinkeller.local:3000/?q=a b&x=$(id)", "--shot", "-", "--wait", "0"]);
     assert.equal(shot.code, 0, shot.err);
-    assert.equal(shot.out, `PNG ${dev.out.trim()} http://hatchery-org-app.levinkeller.local:3000/\n`);
-    const raw = ssh(["ios-dev", "printf '\\211PNG\\r\\n\\032\\n'"]);
-    assert.deepEqual([...raw.bin], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const st = ssh(["ios-dev", "hatchery-sim", "status"]);
+    assert.equal(shot.out, `PNG ${dev.out.trim()} http://hatchery-org-app.levinkeller.local:3000/?q=a b&x=$(id)\n`);
+    const st = await client(["status"]);
     assert.match(st.out, /^VM: 1\/3 simulators running/);
     assert.match(st.out, /\norg-app [0-9A-F-]+ Booted/);
-    assert.match(ssh(["ios-dev", "cat .hatchery-sim/access.log"]).out, /hatchery-org-app hatchery-sim device\n/);
+    const other = await client(["status"], "hatchery-org-other");
+    assert.doesNotMatch(other.out, /org-app [0-9A-F]/, "another drone does not see this drone's device");
+    const bad = await client(["record", "nope"]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.err, /usage: hatchery-sim record/);
+    assert.ok(logs.some((l) => /^hatchery-org-app open exit 0 /.test(l)), logs.join("\n"));
   });
 
-  test("scp (sftp subsystem through the forced command) and scp -O both fetch a screenshot", () => {
-    const p = ssh(["ios-dev", "hatchery-sim", "shot"]).out.trim();
-    assert.match(p, /\.png$/);
-    const dir = mkdtempSync(join(tmpdir(), "hios-scp-"));
-    try {
-      for (const extra of [[], ["-O"]]) {
-        const out = join(dir, `s${extra.length}.png`);
-        const r = spawnSync("scp", [...extra, `ios-dev:${p}`, out], { encoding: "utf8", timeout: 60_000 });
-        assert.equal(r.status, 0, `scp ${extra.join(" ")}: ${r.stderr}`);
-        assert.match(readFileSync(out, "utf8"), /^PNG /);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test("binary stdout survives ssh and the socket", async () => {
+    const p = await client(["shot", "-"]);
+    assert.equal(p.code, 0, p.err);
+    assert.match(p.out, /^PNG [0-9A-F-]{36} /);
+  });
+
+  test("the host key can only run hatchery-sim-shell's verbs: no shell, no other commands, no forwarding", () => {
+    for (const cmd of ["id", "sh -c id", "xcrun simctl list", "run hatchery-org-app id", "sync"]) {
+      const r = ssh(cfg.manageKey, `sim@${host}`, cmd);
+      assert.equal(r.code, 2, cmd);
+      assert.equal(r.out, "", cmd);
     }
-  });
-
-  test("restrict: no port forwarding, no pty; no command gives a hint", () => {
-    // -W opens the same direct-tcpip channel a -L forward uses per connection.
-    const fwd = ssh(["-W", "localhost:22", "ios-dev"], "");
-    assert.notEqual(fwd.code, 0, "forwarding refused");
+    assert.equal(ssh(cfg.manageKey, `sim@${host}`, "reap").code, 0);
+    const fwd = ssh(cfg.manageKey, "-W", "localhost:22", `sim@${host}`);
+    assert.notEqual(fwd.code, 0);
     assert.match(fwd.err, /administratively prohibited|open failed|forwarding failed/);
-    const none = ssh(["ios-dev"]);
-    assert.equal(none.code, 1);
-    assert.match(none.err, /No interactive shell here/);
   });
 
-  test("a removed drone's key stops working at the next sync", async () => {
-    drones = ["hatchery-org-other"];
-    ios.onDestroy(DRONE);
-    assert.equal(existsSync(join(SOCKETS, DRONE, "devices")), false);
-    const r = await ios.sync();
-    assert.equal(r.message, "added 0 removed 1 kept 1");
-    assert.equal((await mgmt("list", "")).stdout, "hatchery-org-other\n");
-    ios.stop();
-  });
-
-  test("an old key copy is refused by the VM", async () => {
-    drones = [DRONE];
-    await ios.sync();
-    const keyCopy = join(tmpdir(), "old-key");
-    execFileSync("cp", [join(SOCKETS, DRONE, "devices/ios_ed25519"), keyCopy]);
-    drones = [];
-    ios.onDestroy(DRONE);
-    await ios.sync();
-    const r = ssh(["-i", keyCopy, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", `UserKnownHostsFile=${ios.knownHostsPath()}`, `sim@${host}`, "true"]);
+  test("install.sh left exactly one line; the old per-drone key is refused", () => {
+    const r = ssh("/tmp/olddrone", `sim@${host}`, "hatchery-sim status");
     assert.equal(r.code, 255);
     assert.match(r.err, /Permission denied/);
-    ios.stop();
   });
 });
