@@ -69,7 +69,7 @@ kann. Die Quelle selbst ist klein.
     <text x="200" y="328" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Rescue-Bundles"}</text>
     <rect x="490" y="58" width="200" height="174" rx="6" style={{fill: "rgba(22,163,74,0.08)", stroke: "#16a34a"}} />
     <text x="590" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Arbeitsmaschine A"}</text>
-    <text x="590" y="99" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"cx43, bei Dauerlast cx53"}</text>
+    <text x="590" y="99" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"cx53, bei Dauerlast ccx43"}</text>
     <text x="590" y="122" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"/work/agent-1"}</text>
     <text x="590" y="138" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, fontFamily: "ui-monospace, monospace"}}>{"/work/agent-2"}</text>
     <text x="590" y="160" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"install · build · test"}</text>
@@ -132,8 +132,10 @@ Details in [compute.mdx](./compute.mdx). Die Regeln für v2:
 
 - **Eine gemeinsame Arbeitsmaschine pro Projekt** (heute: pro Drone). Jeder Agent
   arbeitet in seinem eigenen Verzeichnis `/work/<agent>`.
-- **Klein anfangen** (cx43). Vergrößert wird erst nach Dauerlast, **mindestens 45 Minuten
-  am Limit**, per `resize`.
+- **Standard ist schon groß** (cx53, 16 vCPU / 32 GB; seit 2026-12-09, vorher cx43). Vergrößert
+  wird per `resize` erst bei `upgradeSuggested`: Speicherdruck (OOM-Kill oder zweimal ≥ 90 %
+  Speicher) sofort, CPU erst nach **mindestens 45 Minuten am Limit**. Kein Ausweichen auf
+  kleinere Typen: Rückfall nur auf `cpx51`/`ccx33` (ebenfalls 32 GB).
 - **Gelöscht wird nur**, wenn die Maschine **mindestens 20 Minuten untätig** ist **und**
   die bezahlte Hetzner-Stunde **in höchstens 8 Minuten endet**. Hetzner rechnet pro
   angefangener Stunde ab, früheres Löschen spart nichts.
@@ -208,7 +210,7 @@ Umgebung den gemeinsamen Drone-Key (ohne Projekt-Tag).
     <line x1="430" y1="220" x2="262" y2="220" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
     <text x="345" y="212" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"compute: Maschine holen"}</text>
     <line x1="260" y1="260" x2="598" y2="260" style={{stroke: "#7c8794", strokeWidth: 1.5}} markerEnd="url(#seq2-arrow)" />
-    <text x="515" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"anlegen (cx43)"}</text>
+    <text x="515" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"anlegen (cx53)"}</text>
     <line x1="260" y1="295" x2="428" y2="295" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "5 4"}} markerEnd="url(#seq2-arrow)" />
     <text x="345" y="287" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"Name, IP, SSH-Key"}</text>
     <line x1="430" y1="335" x2="598" y2="335" style={{stroke: "#3b82f6", strokeWidth: 2.5}} markerEnd="url(#seq2-arrow-blue)" />
@@ -316,8 +318,8 @@ repos:
   - controrg/contro-code
   - controrg/contro-debate-prototype
 maschine:
-  typ: cx43          # Start
-  max_typ: cx53      # resize nur nach >= 45 min am Limit
+  typ: cx53          # Start (16 vCPU / 32 GB)
+  max_typ: ccx43     # resize nur bei upgradeSuggested
 devcontainer: agent  # Agents entscheiden, ob devcontainer up auf der Maschine
 android: offen       # siehe Abschnitt Android
 ---
@@ -363,8 +365,8 @@ Preise Stand 2026-12-08.
   </thead>
   <tbody>
     <tr><td>Heutiger Host (dediziert)</td><td>ca. 80 €/Monat</td><td>läuft immer, Platte voll</td></tr>
-    <tr><td>Hetzner Cloud cx43</td><td>0,0305 €/h</td><td>Startgröße der Arbeitsmaschine</td></tr>
-    <tr><td>Hetzner Cloud cx53</td><td>0,0563 €/h</td><td>16 shared vCPU, 32 GB</td></tr>
+    <tr><td>Hetzner Cloud cx43</td><td>0,0305 €/h</td><td>bis 2026-12-08 Startgröße der Arbeitsmaschine</td></tr>
+    <tr><td>Hetzner Cloud cx53</td><td>0,0563 €/h</td><td>16 shared vCPU, 32 GB, Startgröße seit 2026-12-09</td></tr>
     <tr><td>Hetzner Cloud ccx43</td><td>0,5263 €/h</td><td>16 dedizierte vCPU, 64 GB, nur für kurze schwere Läufe</td></tr>
     <tr><td>Dediziert AX42</td><td>117,81 €/Monat brutto + 58,31 € Einrichtung</td><td>falls Android auf eigener Hardware bleiben muss</td></tr>
     <tr><td>Möglicher künftiger Host</td><td>ca. 33 €/Monat</td><td>Cloud cx43 (ca. 19 €) + 200-GB-Volume (0,068 €/GB, ca. 14 €)</td></tr>
@@ -410,8 +412,8 @@ Projekt umgezogen ist; danach werden sie weggeworfen.
   die Regel, auch bei mehreren Claude-Sitzungen. Jede Sitzung hat ihren eigenen Namen
   (`s-<6 Zeichen>` oder `HATCHERY_AGENT_NAME`) und Ordner; `hatchery-workdir` vergibt pro
   Ordner einen Portbereich (`PORT_BASE` = 20000 + 100 × Index) und
-  `COMPOSE_PROJECT_NAME`. Neue Maschine (Resize, `force_new`) nur mit Begründung und
-  `upgradeSuggested` oder ausdrücklichem `override`; gleichzeitige Resizes ergeben eine
+  `COMPOSE_PROJECT_NAME`. Neue Maschine nur per Resize, mit Begründung und
+  `upgradeSuggested` oder ausdrücklichem `override` (gleicher Typ: Ersatz einer kaputten Maschine); gleichzeitige Resizes ergeben eine
   Maschine. Siehe [hatchery-compute, Several orchestrators](./compute.mdx).
 - **Wohin mit Hermes-Agenten** (Uschi, Bob)? Sie laufen heute auch auf dem Host.
 

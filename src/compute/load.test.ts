@@ -85,7 +85,7 @@ test("machineStatus: upgrade on long load or repeated OOM, next type from the la
   st = machineStatus(rec({ samples: [s(0, 1, { oomKills: 3 }), s(30, 1, { oomKills: 4 }), s(55, 1, { oomKills: 5 })] }), cfg, at(55));
   assert.equal(st.oomKills60m, 2);
   assert.equal(st.upgradeSuggested, true);
-  assert.match(st.upgradeReason!, /2 processes OOM-killed/);
+  assert.match(st.upgradeReason!, /^memory: 2 processes OOM-killed/);
   // agents: users of the last 15 min
   st = machineStatus(
     rec({ users: [{ run: "a", agent: "lead", at: at(10).toISOString() }, { run: "b", agent: "old", at: at(0).toISOString() }] }),
@@ -98,7 +98,8 @@ test("machineStatus: upgrade on long load or repeated OOM, next type from the la
 
 test("config: new keys and defaults; an old maxHours pulls defaultHours down", () => {
   const c = loadComputeConfig({ hostId: "h" }, { HATCHERY_HETZNER_TOKEN: "t" })!;
-  assert.equal(c.defaultType, "cx43");
+  assert.equal(c.defaultType, "cx53");
+  assert.equal(c.limits.maxCores, 32, "room for cx53 and a resize to ccx53");
   assert.equal(c.idleMinutes, 20);
   assert.equal(c.hourEndMinutes, 8);
   assert.equal(c.upgradeAfterMinutes, 45);
@@ -112,4 +113,50 @@ test("config: new keys and defaults; an old maxHours pulls defaultHours down", (
   assert.throws(() => loadComputeConfig({ hourEndMinutes: 60 }, {}), /hourEndMinutes/);
   assert.throws(() => loadComputeConfig({ defaultType: "" }, {}), /defaultType/);
   assert.throws(() => loadComputeConfig({ limits: { defaultHours: 13 } }, {}), /defaultHours/);
+});
+
+test("machineStatus: memory pressure suggests an upgrade at once (no 45-min wait); CPU still waits", () => {
+  const cfg = { upgradeAfterMinutes: 45 };
+  // a single new OOM kill between two samples, 5 minutes after the machine started
+  let st = machineStatus(rec({ samples: [s(0, 1, { oomKills: 0 }), s(5, 1, { oomKills: 1 })] }), cfg, at(5));
+  assert.equal(st.upgradeSuggested, true);
+  assert.equal(st.upgradeReason, "memory: 1 process OOM-killed in the last 60 min");
+  // the kill before the 60-min window (counter already 1 at the first sample of the hour) does not count any more
+  st = machineStatus(rec({ samples: [s(0, 1, { oomKills: 0 }), s(5, 1, { oomKills: 1 }), s(70, 1, { oomKills: 1 }), s(75, 1, { oomKills: 1 })] }), cfg, at(75));
+  assert.equal(st.oomKills60m, 0);
+  assert.equal(st.upgradeSuggested, false);
+  // memUsedPct >= 90 in two samples in a row (~10 min)
+  st = machineStatus(rec({ samples: [s(0, 1, { memUsedPct: 50 }), s(5, 1, { memUsedPct: 91 }), s(10, 1, { memUsedPct: 95 })] }), cfg, at(10));
+  assert.equal(st.upgradeSuggested, true);
+  assert.equal(st.upgradeReason, "memory: memUsedPct >= 90 for ~10 min (91%, 95%)");
+  // one high sample is not enough; a gap breaks the streak; a stale streak does not count
+  assert.equal(machineStatus(rec({ samples: [s(0, 1, { memUsedPct: 50 }), s(5, 1, { memUsedPct: 99 })] }), cfg, at(5)).upgradeSuggested, false);
+  assert.equal(machineStatus(rec({ samples: [s(0, 1, { memUsedPct: 95 }), s(30, 1, { memUsedPct: 95 })] }), cfg, at(30)).upgradeSuggested, false);
+  assert.equal(machineStatus(rec({ samples: [s(0, 1, { memUsedPct: 95 }), s(5, 1, { memUsedPct: 95 })] }), cfg, at(40)).upgradeSuggested, false);
+  // CPU alone: only after upgradeAfterMinutes
+  const busy = (n: number) => Array.from({ length: n }, (_, i) => s(i * 5, 9));
+  assert.equal(machineStatus(rec({ samples: busy(3) }), cfg, at(10)).upgradeSuggested, false);
+  assert.match(machineStatus(rec({ samples: busy(9) }), cfg, at(40)).upgradeReason!, /^cpu: load5 >= 8 cores for 45 min$/);
+});
+
+test("machineStatus: suggestedType has more RAM on memory pressure, more cores on CPU; fallback types move up the ladder", () => {
+  const cfg = { upgradeAfterMinutes: 45 };
+  const offers = [
+    { type: "cx43", cores: 8, ramGb: 16, diskGb: 160, eurPerHour: 0.03, arch: "x86", cpuType: "shared" },
+    { type: "cx53", cores: 16, ramGb: 32, diskGb: 320, eurPerHour: 0.056, arch: "x86", cpuType: "shared" },
+    { type: "cpx51", cores: 16, ramGb: 32, diskGb: 360, eurPerHour: 0.07, arch: "x86", cpuType: "shared" },
+    { type: "ccx33", cores: 8, ramGb: 32, diskGb: 240, eurPerHour: 0.12, arch: "x86", cpuType: "dedicated" },
+    { type: "ccx43", cores: 16, ramGb: 64, diskGb: 360, eurPerHour: 0.24, arch: "x86", cpuType: "dedicated" },
+  ];
+  const oom = [s(0, 1, { oomKills: 0 }), s(5, 1, { oomKills: 1 })];
+  const big = (type: string, cores: number, samples: ReturnType<typeof s>[]) => rec({ type, cores, ramGb: 32, samples });
+  assert.equal(machineStatus(big("cx53", 16, oom), cfg, at(5), offers).suggestedType, "ccx43");
+  assert.equal(machineStatus(big("cpx51", 16, oom), cfg, at(5), offers).suggestedType, "ccx43");
+  assert.equal(machineStatus(big("ccx33", 8, oom), cfg, at(5), offers).suggestedType, "ccx43");
+  const busy16 = Array.from({ length: 10 }, (_, i) => s(i * 5, 17, { cores: 16 }));
+  assert.equal(machineStatus(big("cx53", 16, busy16), cfg, at(45), offers).suggestedType, "ccx43");
+  // nothing bigger offered: no suggestion, but still upgradeSuggested
+  const st = machineStatus(big("cx53", 16, oom), cfg, at(5), offers.slice(0, 4));
+  assert.equal(st.upgradeSuggested, true);
+  assert.equal(st.suggestedType, undefined);
 });

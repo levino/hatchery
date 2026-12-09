@@ -19,7 +19,7 @@ import type { Ledger } from "./ledger.ts";
 import { machineStatus, type MachineStatus } from "./load.ts";
 import { budgetLeft, checkCreate, clampHours, costSoFar, filterOffers, spentToday } from "./policy.ts";
 import { LABEL, LimitError, RequestError } from "./types.ts";
-import type { ComputeConfig, ComputeProvider, CreateSpec, MachineRecord, Offer, ProviderMachine } from "./types.ts";
+import type { ComputeConfig, ComputeProvider, CreateSpec, MachineRecord, Offer, ProviderLimit, ProviderMachine } from "./types.ts";
 import { msg } from "../zerg.ts";
 
 export type Ssh = Pick<
@@ -55,19 +55,22 @@ export interface CreateRequest {
   reason: string;
   max_hours?: number;
   agent?: string;
-  /** Create a new machine even though the drone has a work machine; the old one retires. */
-  force_new?: boolean;
+}
+
+/** What replace() (resize) works with; never sent by a client to create. */
+interface ReplaceRequest extends CreateRequest {
   /**
-   * force_new: the work machine the caller last saw. If that one was already
-   * replaced, the replacement is returned (`reused: true`) instead of a third machine.
+   * The work machine the caller last saw. If that one was already replaced,
+   * the replacement is returned (`reused: true`) instead of a third machine.
    */
   from?: string;
-  /** force_new without upgradeSuggested: the caller insists (with a reason); logged as createdBecause. */
+  /** Without upgradeSuggested: the caller insists (with a reason); logged as createdBecause. */
   override?: boolean;
 }
 
 export interface ResizeRequest {
-  type: string;
+  /** Default: the current machine's type (a fresh machine of the same size, for a broken one). */
+  type?: string;
   reason: string;
   agent?: string;
   override?: boolean;
@@ -153,7 +156,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 export const RUN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Users (runs) of a machine are forgotten after this long. */
 const USER_RETENTION_MS = 24 * 3_600_000;
-/** force_new without `from`: a work machine younger than this counts as "created after the caller looked". */
+/** A resize without `from`: a work machine younger than this counts as "created after the caller looked". */
 export const RECENT_REPLACEMENT_MS = 10 * 60_000;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -396,32 +399,46 @@ export class ComputeService {
   }
 
   /**
-   * Offers within the limits. If the provider refused a create for a project
-   * resource limit within the last 7 days (ProviderLimit; Hetzner has no API for
-   * the project limits), offers larger than the remaining core headroom carry
-   * `overCoreLimit: true`, and `providerLimit` says what is known.
+   * Offers within the limits. For every vCPU kind (shared, dedicated: Hetzner
+   * limits them separately) whose create the provider refused for a project
+   * limit within the last 7 days (ProviderLimit; Hetzner has no API for the
+   * project limits), offers of that kind larger than the remaining core
+   * headroom, and every type refused for it, carry `overCoreLimit: true`;
+   * `providerLimits` says what is known (`providerLimit`: the newest).
    */
   async offers() {
     const offers = filterOffers(await this.allOffers(), this.cfg.limits);
-    const pl = this.deps.ledger.providerLimit();
-    if (!pl || this.now().getTime() - Date.parse(pl.at) > PROVIDER_LIMIT_TTL_MS) return { offers, limits: this.cfg.limits };
-    let inUse = pl.coresInUse;
-    try {
-      inUse = await this.projectCores(pl.cpuType);
-    } catch {}
-    const headroom = Math.max(0, pl.maxCores - inUse);
-    return {
-      offers: offers.map((o) => ((!pl.cpuType || o.cpuType === pl.cpuType) && o.cores > headroom ? { ...o, overCoreLimit: true } : o)),
-      limits: this.cfg.limits,
-      providerLimit: {
+    const t = this.now().getTime();
+    const pls = this.deps.ledger.providerLimits().filter((pl) => t - Date.parse(pl.at) <= PROVIDER_LIMIT_TTL_MS);
+    if (!pls.length) return { offers, limits: this.cfg.limits };
+    const known: (ProviderLimit & { refusedTypes: string[]; coresInUseNow: number; headroomCores: number | null; note: string })[] = [];
+    for (const pl of pls) {
+      let inUse = pl.coresInUse;
+      try {
+        inUse = await this.projectCores(pl.cpuType);
+      } catch {}
+      const headroom = pl.maxCores >= 0 && inUse >= 0 ? Math.max(0, pl.maxCores - inUse) : null;
+      const refused = pl.refusedTypes ?? [pl.type];
+      known.push({
         ...pl,
+        refusedTypes: refused,
         coresInUseNow: inUse,
         headroomCores: headroom,
         note:
-          `On ${pl.at} Hetzner refused a ${pl.type} (${pl.requestedCores} ${pl.cpuType} cores) with ${pl.code} while ` +
-          `${pl.coresInUse} cores were in use, so the project limit is at most ${pl.maxCores}. Offers marked overCoreLimit ` +
-          `will probably be refused too; ask Levin to raise the limit in the Hetzner console.`,
-      },
+          `On ${pl.at} Hetzner refused a ${pl.type} (${pl.requestedCores} ${pl.cpuType} cores) with ${pl.code}` +
+          (pl.coresInUse >= 0 ? ` while ${pl.coresInUse} ${pl.cpuType} cores were in use, so the ${pl.cpuType} limit is at most ${pl.maxCores}` : "") +
+          `. Refused for this limit: ${refused.join(", ")}. Offers marked overCoreLimit will probably be refused too; ` +
+          `ask Levin to raise the limit in the Hetzner console.`,
+      });
+    }
+    const over = (o: Offer) =>
+      known.some((k) => (k.cpuType ? o.cpuType === k.cpuType : true) && (k.refusedTypes.includes(o.type) || (k.headroomCores !== null && o.cores > k.headroomCores)));
+    const newest = [...known].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1)!;
+    return {
+      offers: offers.map((o) => (over(o) ? { ...o, overCoreLimit: true } : o)),
+      limits: this.cfg.limits,
+      providerLimit: newest,
+      providerLimits: known,
     };
   }
 
@@ -447,7 +464,7 @@ export class ComputeService {
   }
 
   private statusOf(rec: MachineRecord): MachineStatus {
-    const offered = this.offerCache ? new Set(filterOffers(this.offerCache.offers, this.cfg.limits).map((o) => o.type)) : undefined;
+    const offered = this.offerCache ? filterOffers(this.offerCache.offers, this.cfg.limits) : undefined;
     return machineStatus(rec, this.cfg, this.now(), offered);
   }
 
@@ -558,21 +575,23 @@ export class ComputeService {
   }
 
   /**
-   * The drone's work machine. Without force_new an existing ready machine is
-   * handed out (`reused: true`) instead of creating one; parallel creates of
-   * one drone wait for the same machine. force_new replaces the work machine
-   * (see replace()): only with upgradeSuggested or `override`, and never twice
-   * for the same view.
+   * The drone's work machine: an existing one is handed out (`reused: true`)
+   * instead of creating one; parallel creates of one drone wait for the same
+   * machine. There is no way to get a second one here: a different machine
+   * only comes from resize (see replace()).
    */
   async create(drone: string, run: string, req: CreateRequest): Promise<{ machine: Machine; reused: boolean; note?: string }> {
     if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
     if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
-    if (req.force_new !== undefined && typeof req.force_new !== "boolean") throw new RequestError("force_new must be a boolean", 400);
-    const agent = typeof req.agent === "string" ? req.agent : undefined;
-    if (req.force_new) {
-      const r = await this.replace(drone, run, req, "create with force_new");
-      return { machine: this.view(r.rec), reused: r.reused, ...(r.note ? { note: r.note } : {}) };
+    const legacy = req as { force_new?: unknown; override?: unknown; from?: unknown };
+    if (legacy.force_new !== undefined || legacy.override !== undefined || legacy.from !== undefined) {
+      throw new RequestError(
+        "force_new/override/from are gone: a drone has ONE shared work machine. To get a different one (bigger, or a fresh " +
+          "one of the same size because this one is broken), call resize.",
+        400,
+      );
     }
+    const agent = typeof req.agent === "string" ? req.agent : undefined;
     let existing = this.workMachine(drone);
     let waited = false;
     if (!existing) {
@@ -593,7 +612,7 @@ export class ComputeService {
         (waited ? `It was still booting; waited until it was ready. ` : "") +
         `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
         (wanted && wanted !== fresh.type
-          ? `You asked for ${wanted}, it is ${fresh.type}: call resize only if the work is CPU/RAM-bound and upgradeSuggested.`
+          ? `You asked for ${wanted}, it is ${fresh.type}: call resize only if list shows upgradeSuggested and the work is CPU/RAM-bound.`
           : "");
       return { machine: this.view(fresh), reused: true, note: note.trim() };
     }
@@ -652,8 +671,8 @@ export class ComputeService {
   }
 
   /**
-   * Replaces the drone's work machine (create with force_new, resize). One
-   * machine per drone is the rule, so inside the service mutex:
+   * Replaces the drone's work machine (resize). One machine per drone is the
+   * rule, so inside the service mutex:
    *
    *  - a replacement already being created for this drone is awaited and
    *    returned (`reused: true`): two agents resizing at once get one machine;
@@ -661,6 +680,8 @@ export class ComputeService {
    *    the current one is returned — someone else already replaced it;
    *  - without `from`, a work machine younger than RECENT_REPLACEMENT_MS is
    *    returned for the same reason;
+   *  - a replacement of the same type (the machine is broken: disk full,
+   *    unreachable) needs only the reason;
    *  - otherwise a new machine is created only if the current one shows
    *    upgradeSuggested or the caller passes `override: true` (+ reason);
    *    else 403. The ground is stored as createdBecause.
@@ -668,7 +689,7 @@ export class ComputeService {
   private async replace(
     drone: string,
     run: string,
-    req: CreateRequest,
+    req: ReplaceRequest,
     what: string,
   ): Promise<{ rec: MachineRecord; reused: boolean; note?: string }> {
     if (typeof req.reason !== "string" || !req.reason.trim()) {
@@ -692,7 +713,8 @@ export class ComputeService {
           return { reuse: cur, why: `the drone's work machine ${cur.name} (${cur.type}) was created only ${ageMin} min ago` };
         }
         const st = this.statusOf(cur);
-        if (st.upgradeSuggested) because = `upgradeSuggested on ${cur.name}: ${st.upgradeReason}`;
+        if (req.type === cur.type) because = `replacement of ${cur.name} (same type ${cur.type}): ${req.reason!.trim()}`;
+        else if (st.upgradeSuggested) because = `upgradeSuggested on ${cur.name}: ${st.upgradeReason}`;
         else if (req.override === true) because = `override: ${req.reason!.trim()}`;
         else {
           throw new LimitError(
@@ -700,13 +722,15 @@ export class ComputeService {
               `(load5 ${st.load5 ?? "not sampled yet"} on ${st.cores} cores, atLimitMinutes ${st.atLimitMinutes}, ` +
               `memUsedPct ${st.memUsedPct ?? "?"}, oomKills60m ${st.oomKills60m}). One machine per drone is the rule: share it, ` +
               `each agent in its own /work/<agent>. A new machine retires this one for every agent of the drone, so it needs ` +
-              `upgradeSuggested, or override: true with a reason your lead or the user agreed to.`,
+              `upgradeSuggested, or override: true with a reason your lead or the user agreed to. (A broken machine — disk ` +
+              `full, unreachable — is replaced by a resize to its own type ${cur.type}, with the reason.)`,
           );
         }
       } else {
         because = "no active work machine";
       }
-      const p = this.createRecord(drone, run, { ...req, force_new: true }, because);
+      const { from: _from, override: _override, ...createReq } = req;
+      const p = this.createRecord(drone, run, createReq, because);
       this.track(drone, p);
       return { created: p };
     });
@@ -864,19 +888,23 @@ export class ComputeService {
   }
 
   /**
-   * Creates the server at the provider, with the capacity fallback:
+   * Creates the server at the provider, with the fallback chain:
    *
    *  1. the type in cfg.location, then in each of cfg.fallbackLocations (same
    *     network zone) where the type is offered — on "no capacity" (Hetzner
    *     resource_unavailable / placement_error / 412 / bare 503) or "type not
    *     available in this location";
    *  2. only if the caller did NOT name a type: each of cfg.fallbackTypes the
-   *     same way (smaller, so the machine is created with a warning in
-   *     placementNote rather than not at all).
+   *     same way, each type in every location before the next type. A
+   *     fallback with less RAM than the asked type is never used (an agent is
+   *     better off with a clear refusal than with a machine too small to build
+   *     on). A project limit (resource_limit_exceeded, ...) on one type moves
+   *     on to the next type too (another kind of vCPU has its own limit).
    *
-   * A project limit (resource_limit_exceeded, server_limit_exceeded, ...) stops
-   * at once with 403: another location or type of the same size changes nothing.
-   * Any other provider error is a 502. Sets draft.location/type/placementNote.
+   * A caller-named type that hits a project limit is a 403 at once; if every
+   * type of the chain failed, 403 as well (no small machine). Any other
+   * provider error is a 502. Every refusal is logged with drone, agent, type,
+   * location and the provider's code. Sets draft.location/type/placementNote.
    */
   private async place(
     spec: CreateSpec,
@@ -889,66 +917,97 @@ export class ComputeService {
   ): Promise<{ id: string; ip: string }> {
     const allowed = filterOffers(offers, this.cfg.limits);
     const types: Offer[] = [first];
+    const skipped: string[] = [];
     if (!pinned) {
       for (const t of this.cfg.fallbackTypes) {
         const o = allowed.find((x) => x.type === t);
-        if (o && !types.some((x) => x.type === o.type)) types.push(o);
+        if (!o || types.some((x) => x.type === o.type)) continue;
+        if (o.ramGb < first.ramGb) {
+          skipped.push(`${o.type} skipped (${o.ramGb} GB < ${first.ramGb} GB of ${first.type})`);
+          continue;
+        }
+        types.push(o);
       }
     }
     const locations = [this.cfg.location, ...this.cfg.fallbackLocations.filter((l) => l !== this.cfg.location)];
+    /** Per type: why it was not created ("project core limit (resource_limit_exceeded)", "no capacity in nbg1, fsn1"). */
+    const why = new Map<string, string>();
     const tried: string[] = [];
+    let limitErr: LimitError | null = null;
     const provider = this.deps.provider.name === "hetzner" ? "Hetzner" : this.deps.provider.name;
+    const who = `[${draft.drone}] agent=${draft.agent}`;
     for (const [i, offer] of types.entries()) {
       if (i > 0) {
         try {
           await this.mutex.run(() => this.reserve(draft, offer, hours, now));
         } catch (err) {
           if (err instanceof LimitError) {
-            tried.push(`${offer.type} (${err.message})`);
+            tried.push(`${offer.type}: ${err.message}`);
+            why.set(offer.type, "a hatchery limit");
             continue;
           }
           throw err;
         }
       }
+      const noCapacity: string[] = [];
       for (const loc of locations) {
         if (offer.locations && !offer.locations.includes(loc)) continue;
         try {
           const created = await this.deps.provider.create({ ...spec, type: offer.type, location: loc });
           const elsewhere = loc !== this.cfg.location;
-          const smaller = offer.type !== first.type;
+          const other = offer.type !== first.type;
           draft.location = loc;
-          if (elsewhere || smaller) {
+          if (other) {
             draft.placementNote =
-              `${tried.join("; ")}. ` +
-              (smaller
-                ? `WARNING: created a ${offer.type} (${offer.cores} vCPU / ${offer.ramGb} GB) instead of ${first.type} (${first.cores} vCPU / ${first.ramGb} GB) — ` +
-                  `expect slower builds; resize to ${first.type} later if it is needed and available.`
-                : `Created in ${loc} instead (same network zone).`);
+              `asked ${first.type}, got ${offer.type} (${offer.cores} ${offer.cpuType} vCPU / ${offer.ramGb} GB) because ` +
+              `${first.type}: ${why.get(first.type) ?? "refused"}` +
+              (tried.length ? `. Tried: ${tried.join("; ")}` : "");
+          } else if (elsewhere) {
+            draft.placementNote = `${tried.join("; ")}. Created in ${loc} instead (same network zone).`;
           }
           return created;
         } catch (err) {
           const kind = classifyCreateError(err);
           const code = errCode(err);
-          if (kind === "limit") throw await this.limitRefusal(err, offer);
+          this.log(
+            `[compute] ${provider} refused ${offer.type} in ${loc} ${who}: ${code || "no code"} (${kind})` +
+              (kind === "capacity" || kind === "location" ? "" : `: ${this.redact(errText(err)).slice(0, 200)}`),
+          );
+          if (kind === "limit") {
+            const le = await this.limitRefusal(err, offer);
+            if (pinned) throw le;
+            limitErr = le;
+            why.set(offer.type, `project ${/core|cpu/i.test(le.message) ? "core " : ""}limit (${code || "limit"})`);
+            tried.push(`${offer.type}: project limit (${code || "limit"})`);
+            break; // another location of the same project changes nothing
+          }
           if (kind === "capacity" || kind === "location") {
+            noCapacity.push(loc);
             tried.push(`${offer.type} in ${loc}: ${kind === "capacity" ? "no capacity" : "not available there"}${code ? ` (${code})` : ""}`);
-            this.log(`[compute] ${provider}: ${tried.at(-1)}`);
             continue;
           }
           throw new RequestError(`provider refused to create the machine: ${this.redact(errText(err))}`, 502);
         }
       }
+      if (!why.has(offer.type)) why.set(offer.type, noCapacity.length ? `no capacity in ${noCapacity.join(", ")}` : "not offered in any location");
     }
-    throw new RequestError(
-      `${provider} has no capacity for ${first.type} right now (tried: ${tried.join("; ") || "no location offers it"}). ` +
-        (pinned
-          ? "Pick another type from offers, or omit type to allow the fallback types."
-          : "Try again in a few minutes or pick another type from offers."),
-      503,
+    if (pinned) {
+      throw new RequestError(
+        `${provider} has no capacity for ${first.type} right now (tried: ${tried.join("; ") || "no location offers it"}). ` +
+          "Pick another type from offers, or omit type to allow the fallback types.",
+        503,
+      );
+    }
+    const chain = types.map((t) => `${t.type}: ${why.get(t.type) ?? "not tried"}`).concat(skipped).join("; ");
+    this.log(`[compute] no machine for ${who}: ${chain}`);
+    throw new LimitError(
+      `No work machine could be created: ${chain}. Nothing smaller than ${first.ramGb} GB is created on purpose. ` +
+        (limitErr ? `${limitErr.message} ` : "Try again in a few minutes. ") +
+        "Stop and tell your lead or the user.",
     );
   }
 
-  /** The provider refused for a project limit: remember what we know about it (offers flags), answer 403. */
+  /** The provider refused for a project limit: remember what we know about it (offers flags), build the 403. */
   private async limitRefusal(err: unknown, offer: Offer): Promise<LimitError> {
     const code = errCode(err) || "resource_limit_exceeded";
     const detail = this.redact(errText(err));
@@ -957,7 +1016,7 @@ export class ComputeService {
     try {
       inUse = await this.projectCores(offer.cpuType);
     } catch {}
-    if (cores && inUse !== null) {
+    if (cores) {
       this.deps.ledger.setProviderLimit({
         at: this.now().toISOString(),
         code,
@@ -965,16 +1024,16 @@ export class ComputeService {
         type: offer.type,
         requestedCores: offer.cores,
         cpuType: offer.cpuType,
-        coresInUse: inUse,
-        maxCores: inUse + offer.cores - 1,
+        coresInUse: inUse ?? -1,
+        maxCores: inUse === null ? -1 : inUse + offer.cores - 1,
       });
     }
-    const what = cores ? "core" : code === "server_limit_exceeded" ? "server" : "resource";
+    const what = cores ? `${offer.cpuType} core` : code === "server_limit_exceeded" ? "server" : "resource";
     return new LimitError(
-      `Hetzner project ${what} limit reached (${code}): ${detail}. The project has other servers or a low limit; ` +
+      `Hetzner project ${what} limit reached for ${offer.type} (${code}): ${detail}. The project has other servers or a low limit; ` +
         `ask Levin to raise it in the Hetzner console (project → Limits). ` +
         (inUse !== null ? `In use now: ${inUse} ${offer.cpuType} cores; this ${offer.type} needs ${offer.cores}. ` : "") +
-        "A smaller type from offers may still fit (offers marks the ones that will not: overCoreLimit).",
+        `offers now marks ${offer.type}${cores ? " and other types that will not fit" : ""} overCoreLimit; don't retry it.`,
     );
   }
 
@@ -1126,7 +1185,8 @@ export class ComputeService {
    * `name` is the machine the caller last saw (`from`): if it was already
    * replaced, or a replacement is being created, that one is returned instead
    * (`reused: true`). Needs a reason, and upgradeSuggested on the current
-   * machine or `override` (see replace()). Nothing is copied: agents push their
+   * machine or `override` (see replace()); without `type`, or with the
+   * current type, it is a fresh machine of the same size (the reason only). Nothing is copied: agents push their
    * branches to the new machine. The old machine stays reachable and is
    * deleted by the reaper once idle at the end of its paid hour.
    */
@@ -1135,18 +1195,17 @@ export class ComputeService {
       this.deps.ledger.live().find((m) => m.name === name && m.drone === drone) ??
       this.deps.ledger.state().machines.find((m) => m.name === name && m.drone === drone);
     if (!old) throw new RequestError(`machine ${name} not found`, 404);
-    if (!req || typeof req.type !== "string" || !req.type) throw new RequestError("type is required (see GET /offers)", 400);
-    if (!old.destroyedAt && !old.retiring && req.type === old.type) throw new RequestError(`${name} already is a ${old.type}`, 400);
+    if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
+    if (req.type !== undefined && (typeof req.type !== "string" || !req.type)) throw new RequestError("type must be a machine type from GET /offers", 400);
     const r = await this.replace(
       drone,
       run,
       {
-        type: req.type,
+        type: req.type ?? old.type,
         reason: typeof req.reason === "string" ? req.reason.slice(0, 500) : req.reason,
         agent: req.agent ?? old.agent,
         override: req.override,
         from: name,
-        force_new: true,
       },
       "resize",
     );

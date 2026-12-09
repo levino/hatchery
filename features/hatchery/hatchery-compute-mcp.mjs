@@ -692,7 +692,7 @@ const AGENT_DIR = `${FOLDER} (this session's own folder; other orchestrators of 
 const OVERRIDE = {
   type: "boolean",
   description:
-    "Only if the machine does NOT show upgradeSuggested and your lead or the user agreed: create anyway. Logged with your reason " +
+    "Only if the machine does NOT show upgradeSuggested and your lead or the user agreed: resize anyway. Logged with your reason " +
     "(createdBecause) and affects every agent of the drone.",
 };
 
@@ -710,9 +710,9 @@ const TOOLS = [
     name: "offers",
     description:
       "Machine types you may rent (only those within the configured limits): cores, RAM, disk, EUR per started hour, " +
-      "architecture, shared/dedicated vCPU. Also returns the limits. Upgrade path: cx43 (default) -> cx53 -> ccx33/ccx43 " +
-      "(dedicated, only if shared CPU is too slow). `overCoreLimit: true` = larger than what the Hetzner project's core limit " +
-      "still allows (learned from its last refusal, see providerLimit): don't pick those.",
+      "architecture, shared/dedicated vCPU. Also returns the limits. Default cx53 (16 vCPU / 32 GB, already large); upgrade path " +
+      "-> ccx43 -> ccx53 (dedicated vCPU) only on upgradeSuggested. `overCoreLimit: true` = refused for, or larger than, what " +
+      "the Hetzner project's core limit still allows (learned from its refusals, see providerLimits): don't pick those.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     run: () => api("GET", "/offers"),
   },
@@ -721,13 +721,13 @@ const TOOLS = [
     description:
       "Get this drone's ONE shared work machine (root SSH, Docker, git). If the drone already has one, it is returned " +
       "(`reused: true`) — call `list` first, usually it exists. Otherwise one is created (default type from the host config, " +
-      "normally cx43) and the call blocks until it is ready (1-3 minutes); if one is still booting, create waits for it. " +
-      "When the location has no capacity the host tries other locations, then (only if you did not pass type) a smaller " +
-      "type — `note`/`placementNote` say so. A 403 is a budget or Hetzner project limit: stop and ask. You work in " + AGENT_DIR + ": " +
+      "normally cx53: 16 vCPU / 32 GB) and the call blocks until it is ready (1-3 minutes); if one is still booting, create " +
+      "waits for it. When the default type has no capacity or hits the project limit, the host tries other locations and " +
+      "(only if you did not pass type) other types of the same RAM — `note`/`placementNote` say so (\"asked cx53, got cpx51 " +
+      "because ...\"); never a smaller machine. A 403 is a budget or Hetzner project limit: stop and ask. You work in " + AGENT_DIR + ": " +
       "`ssh <sshAlias> hatchery-workdir " + AGENT + "` once, then `git push <sshAlias>:" + FOLDER + " HEAD:main` and run installs/" +
       "builds/tests there. Do not destroy it: the host deletes it when it is idle at the end of a paid hour. " +
-      "force_new (a second machine that retires the current one for everybody) is refused unless list shows upgradeSuggested " +
-      "or you pass override with a reason.",
+      "There is no second machine: a different one (bigger, or a fresh one because this one is broken) only via resize.",
     inputSchema: {
       type: "object",
       properties: {
@@ -741,25 +741,13 @@ const TOOLS = [
           description: "Hard lifetime in hours for a NEW machine (default from the host config). Ignored when the machine is reused.",
           minimum: 0.1,
         },
-        force_new: {
-          type: "boolean",
-          description:
-            "Replace the drone's machine by a new one (the old one retires for EVERY agent). Rarely right: only with " +
-            "upgradeSuggested (prefer resize) or override. If someone already replaced it, you get that machine (reused).",
-        },
-        from: str("force_new: the machine you saw as active (default: the one this session last saw in list/create)."),
-        override: OVERRIDE,
       },
       required: ["reason"],
       additionalProperties: false,
     },
     run: async (a) => {
       const body = { reason: a.reason, agent: a.agent ?? AGENT };
-      for (const k of ["type", "max_hours", "force_new", "override"]) if (a[k] !== undefined) body[k] = a[k];
-      if (a.force_new) {
-        const from = a.from ?? lastSeen;
-        if (from) body.from = from;
-      }
+      for (const k of ["type", "max_hours"]) if (a[k] !== undefined) body[k] = a[k];
       const r = await api("POST", "/machines", body);
       noteSeen(r);
       return { ...r, ...(r.note ? { note: personal(r.note) } : {}), machine: presentMachine(r.machine) };
@@ -870,29 +858,30 @@ const TOOLS = [
   {
     name: "resize",
     description:
-      "Move the WHOLE drone (every agent and orchestrator) to a bigger machine — a shared decision. Only when `list` shows " +
-      "upgradeSuggested (load at its limit for a long time, or OOM kills) and the work is CPU/RAM-bound; otherwise refused " +
-      "(403) unless override with a reason the lead/user agreed to. Creates the new machine (it becomes the drone's work " +
+      "Move the WHOLE drone (every agent and orchestrator) to another machine — a shared decision, and the only way to get a " +
+      "different machine. Bigger: only when `list` shows upgradeSuggested (memory pressure — an OOM kill or memUsedPct >= 90 " +
+      "for ~10 min — counts at once, CPU at its limit after 45 min) and the work is CPU/RAM-bound; otherwise refused (403) " +
+      "unless override with a reason the lead/user agreed to. Without type (or the same type): a fresh machine of the same " +
+      "size, only when the current one is broken (disk full, unreachable) — say so in reason. Creates the new machine (it becomes the drone's work " +
       "machine, NEW name and ssh alias); the old one keeps running as `retiring` until idle, nothing is copied — every agent " +
       "pushes its branch to the new machine's folder and continues there. If another agent already resized, you get that " +
-      "machine (`reused: true`) instead of a third one. Path: cx43 -> cx53 -> ccx33/ccx43 (dedicated vCPU only if shared " +
-      "CPU is too slow).",
+      "machine (`reused: true`) instead of a third one. Path: cx53 (default) -> ccx43 -> ccx53 (use suggestedType from list).",
     inputSchema: {
       type: "object",
       properties: {
         machine: str("The machine to replace. Default: the active machine this session last saw in list/create."),
-        type: str("New machine type from offers, e.g. \"cx53\" (or the suggestedType from list)."),
+        type: str("New machine type from offers: the suggestedType from list (e.g. \"ccx43\"). Omit only to replace a broken machine by one of the same type."),
         reason: str("Why, e.g. \"load5 >= 8 for 50 min during cargo build\". Required: it affects every agent of the drone."),
         override: OVERRIDE,
       },
-      required: ["type", "reason"],
+      required: ["reason"],
       additionalProperties: false,
     },
     run: async (a) => {
       const from = a.machine || lastSeen;
       if (!from) throw new Error("Call list first: resize replaces the active machine you saw there (or pass machine).");
       const r = await api("POST", `/machines/${encodeURIComponent(from)}/resize`, {
-        type: a.type,
+        ...(a.type !== undefined ? { type: a.type } : {}),
         reason: a.reason,
         agent: AGENT,
         ...(a.override !== undefined ? { override: a.override } : {}),

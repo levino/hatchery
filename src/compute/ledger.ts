@@ -20,7 +20,7 @@ import {
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { RequestError } from "./types.ts";
-import type { ComputeState, MachineRecord, RunRecord } from "./types.ts";
+import type { ComputeState, MachineRecord, ProviderLimit, RunRecord } from "./types.ts";
 
 const DAY_MS = 24 * 3_600_000;
 /** Dead runs are kept this long after they went stale. */
@@ -86,7 +86,12 @@ export class Ledger {
       version: 1,
       machines: parsed.machines,
       runs: parsed.runs ?? [],
-      ...(parsed.providerLimit ? { providerLimit: parsed.providerLimit } : {}),
+      // Before per-cpuType limits there was a single providerLimit.
+      ...(parsed.providerLimits
+        ? { providerLimits: parsed.providerLimits }
+        : (parsed as unknown as { providerLimit?: ProviderLimit }).providerLimit
+          ? { providerLimits: [(parsed as unknown as { providerLimit: ProviderLimit }).providerLimit] }
+          : {}),
     };
   }
 
@@ -177,14 +182,27 @@ export class Ledger {
     return this.live().filter((m) => m.drone === drone);
   }
 
-  /** Last limit refusal of the provider (see ProviderLimit). */
-  providerLimit(): ComputeState["providerLimit"] {
-    return this.state().providerLimit;
+  /** Last limit refusal of the provider per cpuType (see ProviderLimit). */
+  providerLimits(): ProviderLimit[] {
+    return this.state().providerLimits ?? [];
   }
 
-  setProviderLimit(l: NonNullable<ComputeState["providerLimit"]>): void {
+  /** The newest limit refusal of any cpuType. */
+  providerLimit(): ProviderLimit | undefined {
+    return [...this.providerLimits()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).at(-1);
+  }
+
+  /**
+   * Records a refusal; replaces the record of the same cpuType and keeps the
+   * types refused for it within `keepMs` (they stay marked overCoreLimit).
+   */
+  setProviderLimit(l: ProviderLimit, keepMs = 7 * 24 * 3_600_000): void {
     this.mutate((s) => {
-      s.providerLimit = l;
+      const all = s.providerLimits ?? [];
+      const prev = all.find((x) => x.cpuType === l.cpuType);
+      const keep = prev && Date.parse(l.at) - Date.parse(prev.at) <= keepMs ? (prev.refusedTypes ?? [prev.type]) : [];
+      const refusedTypes = [...keep.filter((t) => t !== l.type), l.type];
+      s.providerLimits = [...all.filter((x) => x.cpuType !== l.cpuType), { ...l, refusedTypes }];
     });
   }
 

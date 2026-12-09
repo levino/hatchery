@@ -192,12 +192,12 @@ export interface MachineRecord {
   keyPath: string;
   /** Paths of rescue bundles written before destroy. */
   rescued?: string[];
-  /** Replaced by a newer machine (resize / force_new): no longer handed out by create, deleted when idle at its hour end. */
+  /** Replaced by a newer machine (resize): no longer handed out by create, deleted when idle at its hour end. */
   retiring?: boolean;
   retiredAt?: string; // ISO
   /**
    * Why this machine exists: "first work machine of the drone", "no active work machine",
-   * "upgradeSuggested on <old>: <reason>" or "override: <reason>" (force_new / resize).
+   * "upgradeSuggested on <old>: <reason>" or "override: <reason>" or "replacement of <old> (same type T): <reason>" (resize).
    */
   createdBecause?: string;
   /** Last load samples, oldest first (at most SAMPLE_KEEP). */
@@ -250,17 +250,20 @@ export interface ProviderLimit {
   requestedCores: number;
   /** "shared" | "dedicated" of the refused type; usage was counted for this kind only, if known. */
   cpuType: string;
-  /** Cores of the project's servers at that moment (all servers, not only ours). */
+  /** Cores of the project's servers at that moment (all servers, not only ours); -1 if unknown. */
   coresInUse: number;
-  /** Upper bound of the limit: coresInUse + requestedCores - 1. */
+  /** Upper bound of the limit: coresInUse + requestedCores - 1; -1 if unknown. */
   maxCores: number;
+  /** Every type of this cpuType refused for the limit since (newest last): offers marks them overCoreLimit. */
+  refusedTypes?: string[];
 }
 
 export interface ComputeState {
   version: 1;
   machines: MachineRecord[];
   runs: RunRecord[];
-  providerLimit?: ProviderLimit;
+  /** One per cpuType ("shared", "dedicated"): Hetzner limits them separately. */
+  providerLimits?: ProviderLimit[];
 }
 
 // ---------------------------------------------------------------------------

@@ -84,8 +84,8 @@ projekt: ${project}
 repos:            # copy only: the authoritative list is on the host (hatchery repo list ${project})
 ${repoLines}
 maschine:
-  typ: ${opts.machineType ?? "cx43"}        # start small
-  max_typ: cx53    # resize only after >= 45 min at the limit (upgradeSuggested)
+  typ: ${opts.machineType ?? "cx53"}        # default: 16 vCPU / 32 GB, already large
+  max_typ: ccx43   # resize only on upgradeSuggested (memory pressure at once, CPU after 45 min)
 devcontainer: agent  # agents decide whether to run devcontainer up on the work machine
 ---
 

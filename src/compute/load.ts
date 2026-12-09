@@ -22,7 +22,7 @@
  *                   started hour in full
  */
 import { hoursBilled } from "./policy.ts";
-import type { ComputeConfig, LoadSample, MachineRecord } from "./types.ts";
+import type { ComputeConfig, LoadSample, MachineRecord, Offer } from "./types.ts";
 
 export const SAMPLE_KEEP = 24;
 /** A user (run) counts as "currently using" a machine this long after its last create/exec. */
@@ -30,12 +30,16 @@ export const USER_ACTIVE_MIN = 15;
 export const BUSY_LOAD_FRACTION = 0.2;
 /** Gap between two samples that breaks an at-limit streak. */
 const STREAK_GAP_MS = 15 * 60_000;
-const OOM_SUGGEST = 2;
+/** Memory pressure: suggest an upgrade at once (no upgradeAfterMinutes wait) at this memUsedPct in two samples in a row. */
+export const MEM_HIGH_PCT = 90;
 /**
- * Upgrade path, smallest first: shared vCPU first (cx43 8/16 GB, cx53 16/32 GB),
- * dedicated (ccx33, ccx43) only when shared CPU is too slow.
+ * Upgrade path, smallest first: shared vCPU (cx43 8/16 GB, cx53 16/32 GB, the
+ * default), then dedicated vCPU (ccx43, ccx53). A type off the ladder (a
+ * fallback such as cpx51 or ccx33) moves to the first ladder type that is
+ * bigger. With offer data, the suggestion must have more RAM (memory pressure)
+ * or more cores (CPU) than the current type.
  */
-export const UPGRADE_LADDER = ["cx43", "cx53", "ccx33", "ccx43"];
+export const UPGRADE_LADDER = ["cx43", "cx53", "ccx43", "ccx53"];
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -109,10 +113,49 @@ export function activeAgents(rec: MachineRecord, now: Date): string[] {
   return [...new Set((rec.users ?? []).filter((u) => Date.parse(u.at) >= t).map((u) => u.agent))];
 }
 
-function nextType(type: string, offered?: Set<string>): string | undefined {
-  const i = UPGRADE_LADDER.indexOf(type);
-  if (i < 0) return undefined;
-  return UPGRADE_LADDER.slice(i + 1).find((t) => !offered || offered.has(t));
+function nextType(rec: MachineRecord, memory: boolean, offered?: Set<string> | Offer[]): string | undefined {
+  const i = UPGRADE_LADDER.indexOf(rec.type);
+  const candidates = i >= 0 ? UPGRADE_LADDER.slice(i + 1) : UPGRADE_LADDER;
+  const offers = Array.isArray(offered) ? new Map(offered.map((o) => [o.type, o])) : null;
+  return candidates.find((t) => {
+    if (offered instanceof Set) return offered.has(t);
+    if (!offers) return true;
+    const o = offers.get(t);
+    if (!o) return false;
+    const ram = rec.ramGb ?? 0;
+    return memory ? o.ramGb > ram : o.cores > rec.cores || (o.cores === rec.cores && o.cpuType === "dedicated" && o.ramGb >= ram);
+  });
+}
+
+/**
+ * OOM kills since the newest sample before the last 60 min: the sum of the
+ * counter's increases between consecutive samples (a reboot resets it).
+ */
+function oomKillsSince(samples: LoadSample[], since: number): number {
+  let n = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const a = samples[i - 1];
+    const b = samples[i];
+    if (Date.parse(b.at) < since || a.oomKills < 0 || b.oomKills < 0) continue;
+    n += Math.max(0, b.oomKills - a.oomKills);
+  }
+  return n;
+}
+
+/** Minutes the last samples (consecutive, at most STREAK_GAP_MS apart, the newest fresh) stayed at >= MEM_HIGH_PCT. 0 below two samples. */
+function memHighMinutes(samples: LoadSample[], now: Date): { minutes: number; pcts: number[] } {
+  const newest = samples.at(-1);
+  if (!newest || newest.memUsedPct < MEM_HIGH_PCT || now.getTime() - Date.parse(newest.at) > STREAK_GAP_MS) return { minutes: 0, pcts: [] };
+  let first = newest;
+  const pcts = [newest.memUsedPct];
+  for (let i = samples.length - 2; i >= 0; i--) {
+    const s = samples[i];
+    if (s.memUsedPct < MEM_HIGH_PCT || Date.parse(first.at) - Date.parse(s.at) > STREAK_GAP_MS) break;
+    first = s;
+    pcts.unshift(s.memUsedPct);
+  }
+  if (pcts.length < 2) return { minutes: 0, pcts };
+  return { minutes: Math.round((Date.parse(newest.at) - Date.parse(first.at)) / 60_000) + 5, pcts };
 }
 
 export interface MachineStatus {
@@ -145,21 +188,23 @@ export function machineStatus(
   rec: MachineRecord,
   cfg: Pick<ComputeConfig, "upgradeAfterMinutes">,
   now: Date,
-  offered?: Set<string>,
+  offered?: Set<string> | Offer[],
 ): MachineStatus {
   const samples = rec.samples ?? [];
   const last = samples.at(-1);
   const hourAgo = now.getTime() - HOUR_MS;
   const recent = samples.filter((s) => Date.parse(s.at) >= hourAgo);
   const limit = atLimitMinutes(samples, now);
-  let oom = 0;
-  const withOom = recent.filter((s) => s.oomKills >= 0);
-  if (withOom.length >= 2) oom = Math.max(0, withOom.at(-1)!.oomKills - withOom[0].oomKills);
+  const oom = oomKillsSince(samples, hourAgo);
+  const mem = memHighMinutes(samples, now);
   const reasons: string[] = [];
-  if (limit >= cfg.upgradeAfterMinutes) reasons.push(`load5 >= ${last!.cores} cores for ${limit} min`);
-  if (oom >= OOM_SUGGEST) reasons.push(`${oom} processes OOM-killed in the last 60 min`);
+  // Memory pressure counts at once: a build that gets OOM-killed does not get faster by waiting.
+  if (oom >= 1) reasons.push(`memory: ${oom} process${oom === 1 ? "" : "es"} OOM-killed in the last 60 min`);
+  if (mem.minutes > 0) reasons.push(`memory: memUsedPct >= ${MEM_HIGH_PCT} for ~${mem.minutes} min (${mem.pcts.join("%, ")}%)`);
+  const memory = reasons.length > 0;
+  if (limit >= cfg.upgradeAfterMinutes) reasons.push(`cpu: load5 >= ${last!.cores} cores for ${limit} min`);
   const { paidUntil, minutesLeft } = paidHour(rec, now);
-  const suggestedType = reasons.length ? nextType(rec.type, offered) : undefined;
+  const suggestedType = reasons.length ? nextType(rec, memory, offered) : undefined;
   return {
     retiring: !!rec.retiring,
     cores: last?.cores ?? rec.cores,

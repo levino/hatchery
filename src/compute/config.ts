@@ -16,16 +16,23 @@ export const DEFAULT_LIMITS: Limits = {
   maxMachines: 6,
   // 2 = the drone's work machine plus a retiring one during a resize.
   maxMachinesPerDrone: 2,
-  maxCores: 16,
+  // Per machine. 16 fits the default cx53 and its fallbacks; 32 leaves room for a resize to ccx53.
+  maxCores: 32,
   maxHours: 12,
   defaultHours: 10,
 };
 
-export const DEFAULT_TYPE = "cx43";
+/** 16 shared vCPU / 32 GB: agents get a large machine by default. */
+export const DEFAULT_TYPE = "cx53";
 /** Same network zone (eu-central) as the default location nbg1. */
 export const DEFAULT_FALLBACK_LOCATIONS = ["fsn1", "hel1"];
-/** Next smaller shared x86 type; only for creates that did not name a type. */
-export const DEFAULT_FALLBACK_TYPES = ["cx33"];
+/**
+ * Tried in this order when the default type has no capacity in any location or
+ * hits the project limit (only for creates that did not name a type). Same RAM
+ * class as cx53 (32 GB); a fallback with less RAM than the default type is never
+ * used. cpx51: 16 shared vCPU (AMD) / 32 GB; ccx33: 8 dedicated vCPU / 32 GB.
+ */
+export const DEFAULT_FALLBACK_TYPES = ["cpx51", "ccx33"];
 
 /** Ledger and keys live here. */
 export function computeDir(socketDir: string): string {

@@ -23,12 +23,14 @@ say compute is not enabled for this drone, work locally (keep it light).
 
 - **Call `list` first.** There is normally exactly one work machine per drone, shared by all its
   agents (`active: true`). `create` returns it if it exists (`reused: true`); only if there is none
-  does it create one (default type, normally `cx43`: 8 vCPU / 16 GB, about €0.03/h). Give a
+  does it create one (default type, normally `cx53`: 16 vCPU / 32 GB — already large). Give a
   concrete `reason`. A machine with `state: "booting"` is coming: call `create` (it waits for it),
   never make a second one.
-- **No capacity?** The host retries other locations (`fsn1`, `hel1`) by itself and, if you did not
-  pass `type`, a smaller type; `note`/`placementNote` say so (a `WARNING` = smaller than asked).
-  `offers` marks types the Hetzner project cannot take right now (`overCoreLimit`).
+- **No capacity / project limit?** The host retries other locations (`fsn1`, `hel1`) by itself and,
+  if you did not pass `type`, other types with the same 32 GB (`cpx51`, then `ccx33`), never a
+  smaller one; `note`/`placementNote` say so ("asked cx53, got cpx51 because …"). If none fits you
+  get a 403: stop and ask. `offers` marks types the Hetzner project cannot take right now
+  (`overCoreLimit`) — don't pick those.
 - **Work only in your own folder.** Every Claude session has its own agent name — `yourAgentName`
   / `yourFolder` in `list` and `create`, e.g. `s-1a2b3c` → `/work/s-1a2b3c` (or
   `HATCHERY_AGENT_NAME` if set). Omit `agent` and you get it. Sub-agents use
@@ -112,11 +114,13 @@ the drone are refused.
 (how long load5 has been ≥ cores), `memUsedPct`, `idleMinutes`, `agents` using it,
 `minutesLeftInPaidHour` and `upgradeSuggested` (+ `upgradeReason`, `suggestedType`).
 
-- Start small. Only if `upgradeSuggested` is true **and** your work is CPU/RAM-bound, call
-  `resize` with the next bigger type and a `reason`: `cx53` (16 shared vCPU / 32 GB, about
-  €0.056/h), then `ccx33`/`ccx43` (dedicated vCPU) only if shared CPU is too slow. Without
-  `upgradeSuggested` the host refuses (403); `override: true` exists for the case your lead or the
-  user decided otherwise — it is logged with your reason (`createdBecause`).
+- The default machine is already large. Only if `upgradeSuggested` is true **and** your work is
+  CPU/RAM-bound, call `resize` with `suggestedType` (normally `ccx43`, then bigger) and a `reason`.
+  Memory pressure counts at once (an OOM kill, or `memUsedPct` ≥ 90 for ~10 min); CPU at its limit
+  only after 45 min. Without `upgradeSuggested` the host refuses (403); `override: true` exists for
+  the case your lead or the user decided otherwise — it is logged with your reason (`createdBecause`).
+- **Broken machine** (disk full, unreachable, Docker wedged): `resize` without `type` gives a fresh
+  machine of the same type; say what is broken in `reason`. Not for anything else.
 - After `resize` the new machine (new name and alias) is the drone's work machine. Nothing is
   copied: every agent pushes its branch to the new machine's folder and continues there; start
   your forwards again there. The old one is `retiring` and goes away by itself once idle. Any
@@ -128,10 +132,10 @@ the drone are refused.
 Several independent Claude sessions (orchestrators) can work in this drone at once. They share
 **one** work machine — that is the rule, not a fallback:
 
-- **Don't create or resize without need.** `create` hands you the shared machine. `force_new`
-  and `resize` replace it **for everybody** (all other sessions must move their work), so both need
-  a `reason`, and the host refuses them unless the machine shows `upgradeSuggested` or you pass
-  `override` with a reason your lead or the user agreed to.
+- **Don't resize without need.** `create` hands you the shared machine; there is no second one.
+  `resize` replaces it **for everybody** (all other sessions must move their work), so it needs a
+  `reason`, and the host refuses a bigger type unless the machine shows `upgradeSuggested` or you
+  pass `override` with a reason your lead or the user agreed to.
 - **Coordinate through `list`**: `agents` shows who used the machine in the last 15 min, `workDirs`
   whose folders are on it, `load5`/`atLimitMinutes`/`memUsedPct` how busy it is, `createdBecause`
   why it exists. A loaded machine with several agents on it is normal; wait or run less in

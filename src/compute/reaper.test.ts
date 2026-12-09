@@ -197,7 +197,7 @@ test("reaper: a retiring machine is deleted once idle at its hour end; the new o
   try {
     const old = await machine(k);
     k.clock.t = T0 + 10 * MIN;
-    const fresh = (await k.svc.create(A, "run-1", { type: "cx22", reason: "y", force_new: true, override: true })).machine;
+    const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
     load.current = IDLE;
     const r = await reapAt(k, 52);
     assert.deepEqual(r.actions.map((a) => [a.name, a.rule]), [[old.name, "idle-hour-end"]]);

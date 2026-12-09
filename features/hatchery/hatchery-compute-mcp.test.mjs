@@ -146,15 +146,15 @@ test("initialize, tools/list, ping, unknown method, tools/call + run header", as
   for (const t of list.result.tools) assert.equal(t.inputSchema.type, "object");
   const tool = (n) => list.result.tools.find((t) => t.name === n);
   assert.deepEqual(tool("create").inputSchema.required, ["reason"]);
-  assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "force_new", "from", "max_hours", "override", "reason", "type"]);
-  assert.deepEqual(tool("resize").inputSchema.required, ["type", "reason"]);
+  assert.deepEqual(Object.keys(tool("create").inputSchema.properties).sort(), ["agent", "max_hours", "reason", "type"]);
   assert.deepEqual(tool("forward").inputSchema.properties.action.enum, ["start", "list", "stop"]);
   assert.deepEqual(Object.keys(tool("exec").inputSchema.properties).sort(), ["background", "command", "log_name", "machine", "timeout_sec", "workdir"]);
   // the model is told the shared-machine rules where it decides
   assert.match(tool("create").description, /reused: true/);
   assert.match(tool("create").description, /\/work\/s-[0-9a-f]{6} \(this session's own folder/);
   assert.match(tool("destroy").description, /Normally do NOT call this/);
-  assert.match(tool("resize").description, /cx43 -> cx53 -> ccx33\/ccx43/);
+  assert.match(tool("resize").description, /cx53 \(default\) -> ccx43 -> ccx53/);
+  assert.deepEqual(tool("resize").inputSchema.required, ["reason"]);
 
   assert.deepEqual((await s.call("ping")).result, {});
   const unk = await s.call("does/not/exist");
@@ -218,11 +218,11 @@ test("create writes key + ssh config and strips privateKey; destroy cleans up", 
   await s.close();
 });
 
-test("create forwards force_new/type, exec forwards workdir, resize keeps the old alias (it retires)", async () => {
+test("create forwards type, exec forwards workdir, resize keeps the old alias (it retires)", async () => {
   const s = startShim();
-  const r = await s.tool("create", { reason: "build", agent: "lead", force_new: true });
+  const r = await s.tool("create", { reason: "build", agent: "lead", type: "cx53" });
   assert.ok(!r.isError, r.data);
-  assert.deepEqual(requests.at(-1).body, { reason: "build", agent: "lead", force_new: true });
+  assert.deepEqual(requests.at(-1).body, { reason: "build", agent: "lead", type: "cx53" });
   assert.match(r.data.machine.howToUse, /\/work\/s-[0-9a-f]{6}/);
   assert.match(r.data.machine.howToUse, /hatchery-workdir/);
   const name = r.data.machine.name;
@@ -318,7 +318,7 @@ test("agent name: unique per session (s-<6>), HATCHERY_AGENT_NAME wins; shown as
   assert.match(out, /^s-[0-9a-f]{6}$/, "an invalid HATCHERY_AGENT_NAME falls back");
 });
 
-test("force_new and resize send the machine this session last saw as `from`; resize needs a view", async () => {
+test("resize sends the machine this session last saw; without type it asks for the same type; resize needs a view", async () => {
   const s = startShim();
   try {
     const none = await s.tool("resize", { type: "cx53", reason: "r" });
@@ -326,9 +326,10 @@ test("force_new and resize send the machine this session last saw as `from`; res
     assert.match(none.data, /Call list first/);
     const c = await s.tool("create", { reason: "x" });
     const seen = c.data.machine.name;
-    await s.tool("create", { reason: "y", force_new: true, override: true });
-    assert.equal(requests.at(-1).body.from, seen);
-    assert.equal(requests.at(-1).body.override, true);
+    const fixed = await s.tool("resize", { reason: "disk full" });
+    assert.ok(!fixed.isError, fixed.data);
+    assert.equal(requests.at(-1).url, `/machines/${seen}/resize`);
+    assert.deepEqual(Object.keys(requests.at(-1).body).sort(), ["agent", "reason"], "no type: the host keeps the current one");
     const l = await s.tool("list");
     const rz = await s.tool("resize", { type: "cx53", reason: "at limit" });
     assert.ok(!rz.isError, rz.data);

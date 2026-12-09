@@ -84,11 +84,13 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
 
 ## One work machine per drone
 
-- **Ownership is the drone.** `create` without `force_new` hands out the drone's
+- **Ownership is the drone.** `create` hands out the drone's
   current work machine — live, ready, not retiring — with `reused: true` instead of
   creating one; parallel creates of one drone wait for the same machine. Only if the
   drone has none is a machine created, of type `type` or, if omitted,
-  `compute.defaultType` (default `cx43`: 8 shared vCPU, 16 GB, about €0.03/h).
+  `compute.defaultType` (default `cx53`: 16 shared vCPU, 32 GB, about €0.056/h — already
+  large; agents are told not to start smaller). `create` has no way to get a second machine:
+  `force_new`, `override` and `from` are gone (400 that points to `resize`).
   On reuse `type` and `max_hours` are ignored (the answer says so in `note`).
 - **Per-agent folders.** `/work` is a plain directory. Every agent works in
   `/work/<agent>`: `hatchery-workdir <agent>` (installed by cloud-init in
@@ -105,18 +107,25 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
   test-runner temp). The skill's main rule: edit code in the worktree, push the branch,
   run `pnpm install`, `cargo build` and test suites on the work machine. Artifacts die
   with the machine; results and commits are fetched back promptly.
-- **Start small, grow on evidence.** The service samples the machine's load; once
-  load5 has been ≥ cores for `upgradeAfterMinutes` (45) or two processes were
-  OOM-killed within an hour, `list` shows `upgradeSuggested` with a reason and a
-  `suggestedType`. Path: `cx43` → `cx53` (16 shared vCPU, 32 GB, about €0.056/h) →
-  `ccx33`/`ccx43` (dedicated vCPU, only if shared CPU is too slow).
+- **Grow on evidence.** The service samples the machine's load every 5 minutes.
+  `list` shows `upgradeSuggested` with an `upgradeReason` and a `suggestedType`:
+  - **memory, at once:** a sample shows a new OOM kill (`memory: N process(es) OOM-killed
+    in the last 60 min`), or `memUsedPct` ≥ 90 in two consecutive samples (`memory:
+    memUsedPct >= 90 for ~N min (…)`); `suggestedType` then has more RAM;
+  - **cpu, after `upgradeAfterMinutes` (45):** load5 ≥ cores the whole time (`cpu: load5 >=
+    C cores for N min`); `suggestedType` then has more cores.
+  Path: `cx53` (default) → `ccx43` (16 dedicated vCPU, 64 GB) → `ccx53`; the fallback types
+  `cpx51`/`ccx33` also move up to `ccx43`.
 - **`resize`** creates the bigger machine (it becomes the work machine) and marks the
   old one `retiring`: still reachable, no longer handed out by `create`, deleted by the
   reaper once idle at the end of its paid hour. Nothing is copied — every agent pushes
   its branch to the new machine. Old and new together need `maxMachinesPerDrone` ≥ 2
-  (the default); `create` with `force_new` does the same without naming the old machine.
-  Both need a `reason` and are refused unless the current machine shows
-  `upgradeSuggested` or the caller passes `override: true` — see "Several orchestrators".
+  (the default). It needs a `reason`; a different type is refused unless the current
+  machine shows `upgradeSuggested` or the caller passes `override: true` — see "Several
+  orchestrators". `resize` without `type` (or with the current type) is the way to replace a
+  **broken** machine (disk full, unreachable) by a fresh one of the same size: allowed with
+  the reason alone, recorded as `createdBecause: "replacement of <old> (same type T): <reason>"`.
+  The skill limits it to broken machines.
 - **Billing per started hour.** Hetzner bills every started hour, so a machine is never
   deleted early in its paid hour for being idle: the reaper deletes it when it has been
   idle for `idleMinutes` (20) **and** at most `hourEndMinutes` (8) of its current paid hour
@@ -138,13 +147,14 @@ use the real folder instead of `/work/<agent>`. Sub-agents of a session use
 `<name>-<sub>`. `hatchery-compute-mcp --agent-name` prints the name a new process
 would get from the environment.
 
-**Justified replacement only.** `create` with `force_new` and `resize` replace the work
-machine for every agent of the drone. Both require a non-empty `reason` (400 otherwise).
-The service refuses them with 403 (`LimitError`, the message gives the current load and
+**Justified replacement only.** `resize` is the only way to another machine and replaces the
+work machine for every agent of the drone. It requires a non-empty `reason` (400 otherwise).
+For a different type the service refuses it with 403 (`LimitError`, the message gives the current load and
 says why) unless the current work machine shows `upgradeSuggested` or the caller passes
 `override: true`. Every machine records why it exists as `createdBecause` — "first work
 machine of the drone", "no active work machine", "upgradeSuggested on &lt;old&gt;:
-&lt;upgradeReason&gt;" or "override: &lt;reason&gt;" — in the ledger, in the host log line
+&lt;upgradeReason&gt;", "override: &lt;reason&gt;" or "replacement of &lt;old&gt; (same type
+T): &lt;reason&gt;" — in the ledger, in the host log line
 ("because: …") and in `list`. `maxMachinesPerDrone` still applies on top.
 
 **One new machine per decision.** Two sessions that hit the limit at the same moment
@@ -156,8 +166,7 @@ both call `resize`. The decision is made inside the service mutex, per drone:
    longer the work machine, the current work machine is returned (`reused: true`):
    someone else already replaced it. `resize` always has a view — the machine in its
    path; the shim sends the active machine the session last saw in `list`/`create`/
-   `resize` (or one an exec notice pointed to) when the caller names none. `create`
-   with `force_new` passes `from` the same way.
+   `resize` (or one an exec notice pointed to) when the caller names none.
 3. Without `from` (an old shim, a direct socket call), a work machine younger than 10
    minutes counts as "created after the caller looked" and is returned likewise.
 4. Only then are `upgradeSuggested`/`override` checked and a new machine created.
@@ -277,12 +286,13 @@ All bodies JSON (max 64 KiB, else 413). Every request carries `X-Hatchery-Run: <
 A run id belongs to the first drone that used it (409 from any other drone).
 Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
 403 = a limit refused, the message says which and what to do (ask the lead) — including
-`force_new`/`resize` without `upgradeSuggested` or `override`, and a Hetzner project limit
-(`resource_limit_exceeded`, `server_limit_exceeded`, any `*_limit_exceeded`; message names the code,
-"ask Levin to raise it in the Hetzner console"; no other location or type is tried);
+`resize` to another type without `upgradeSuggested` or `override`, a Hetzner project limit on a
+type the caller named (`resource_limit_exceeded`, `server_limit_exceeded`, any `*_limit_exceeded`;
+message names the code, "ask Levin to raise it in the Hetzner console"), and the default chain
+failing completely (below; never a smaller machine);
 404 = not this drone's machine (other drones' names are never revealed);
 502 = the provider refused (message redacted, no tokens);
-503 = no capacity anywhere after the capacity fallback (below; nothing is left behind) — pick another offer;
+503 = no capacity anywhere for a type the caller named (nothing is left behind) — pick another offer;
 504 = the machine did not become ready within `bootTimeoutSec` (it was deleted);
 500 = unexpected, generic message, details only in the host log.
 
@@ -293,8 +303,8 @@ Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
   <tbody>
     <tr><td><code>POST /heartbeat</code></td><td>–</td><td><code>{"{ ok }"}</code></td></tr>
     <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, machines, spentTodayEur, budgetLeftEur }"}</code>; <code>machines</code> = this drone's machines with the load/billing/idle view (no keys)</td></tr>
-    <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits, providerLimit? }"}</code>; <code>Offer.locations</code> = where the type can be created, <code>overCoreLimit: true</code> = larger than the core headroom learned from the last Hetzner limit refusal (below). Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
-    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent?, force_new?, from?, override? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one; if one is still booting (even one whose create request died), waits for it and returns it (<code>reused: true</code>); else a new one after it is ready (<code>note</code> = capacity fallback, if any). With <code>force_new</code>: a replacement, or an already made one with <code>reused: true</code> (see "Several orchestrators")</td></tr>
+    <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits, providerLimit?, providerLimits? }"}</code>; <code>Offer.locations</code> = where the type can be created, <code>overCoreLimit: true</code> = refused for the project limit before, or larger than the core headroom learned from it (below; per vCPU kind in <code>providerLimits</code>, <code>providerLimit</code> = the newest). Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
+    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one; if one is still booting (even one whose create request died), waits for it and returns it (<code>reused: true</code>); else a new one after it is ready (<code>note</code> = <code>placementNote</code> of a fallback, if any). <code>force_new</code>/<code>override</code>/<code>from</code> = 400 (use resize)</td></tr>
     <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, work machine first, then retiring ones</td></tr>
     <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>, deletes at once</td></tr>
     <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec?, background?, log_name? }"}</code></td><td><code>{"{ exitCode, stdout, stderr, notice?, replacedBy? }"}</code> (each capped at 64 KiB, tail kept; <code>notice</code> on a retiring machine); with <code>background: true</code> also <code>{"{ background, pid, log, hint }"}</code>, at once</td></tr>
@@ -326,8 +336,8 @@ nothing retires (callers that waited for it get the error too).
 
 The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
 `features/hatchery/hatchery-compute-mcp.mjs`, version 1.15.0 with the feature) maps one tool
-to each endpoint: `host_status`, `offers`, `create` (`force_new`, `from`, `override`), `list`,
-`exec` (`workdir`), `destroy`, `resize` (`machine` optional, `override`), plus the local
+to each endpoint: `host_status`, `offers`, `create` (`type`, `max_hours`), `list`,
+`exec` (`workdir`), `destroy`, `resize` (`machine` and `type` optional, `override`), plus the local
 `forward`. It sends `POST /heartbeat` every 60 s, fills in the session's agent name and the
 implicit `from`, and puts notices first. The hatchery feature registers it (user scope) and installs the
 `hatchery-compute` skill in post-start, but only when `compute.sock` exists. The `resize` tool
@@ -411,13 +421,13 @@ that no longer exist.
   "provider": "hetzner",
   "location": "nbg1",
   "fallbackLocations": ["fsn1", "hel1"],
-  "fallbackTypes": ["cx33"],
+  "fallbackTypes": ["cpx51", "ccx33"],
   "image": "docker-ce",
   "hostId": "levin-development",
   "limits": { "dailyBudgetEur": 20, "maxMachines": 6, "maxMachinesPerDrone": 2,
-              "maxCores": 16, "maxHours": 12, "defaultHours": 10 },
+              "maxCores": 32, "maxHours": 12, "defaultHours": 10 },
   "bootTimeoutSec": 600, "runStaleSec": 900, "reapIntervalSec": 300,
-  "defaultType": "cx43", "idleMinutes": 20, "hourEndMinutes": 8,
+  "defaultType": "cx53", "idleMinutes": 20, "hourEndMinutes": 8,
   "upgradeAfterMinutes": 45, "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
 }
 ```
@@ -452,29 +462,39 @@ A failed `POST /servers` is classified by its Hetzner error code (`classifyCreat
 - **capacity** (`resource_unavailable`, `placement_error`, HTTP 412, a 503 without code) → next location
 - **location** ("unsupported location for server type") → next location
 - **limit** (`resource_limit_exceeded`, `server_limit_exceeded`, other `*_limit_exceeded`, not
-  `rate_limit_exceeded`) → **403 at once**, nothing else tried
+  `rate_limit_exceeded`) → no other location (same project); a type the caller named gets the
+  **403 at once**, the default type moves on to the next type of the chain
 - **other** (everything else, incl. 503 `service_error`) → 502
 
 Order: the type in `location`, then in each of `fallbackLocations` (default `fsn1`, `hel1`: same
 network zone eu-central as `nbg1`) where the type is offered (`Offer.locations`). Only if the
-caller did **not** name a `type`: then each of `fallbackTypes` (default `cx33`, the next smaller
-shared x86 type; x86 only, so images and builds stay the same) the same way, re-checked against
-limits and budget. The location is stored per machine (`location` in ledger, `list`,
-`hatchery compute list`); a fallback sets `placementNote` (returned as `note` by create, with a
-`WARNING` if the machine is smaller than asked).
+caller did **not** name a `type`: then each of `fallbackTypes` (default `cpx51` — 16 shared vCPU /
+32 GB — then `ccx33` — 8 dedicated vCPU / 32 GB) the same way, each in every location before the
+next type, re-checked against limits and budget. A fallback type with less RAM than the default is
+skipped: **nothing smaller than the default's RAM is ever created**; if the whole chain fails the
+answer is a 403 naming every type and why ("No work machine could be created: …"). The location
+is stored per machine (`location` in ledger, `list`, `hatchery compute list`); a fallback sets
+`placementNote`, e.g. "asked cx53, got ccx33 (8 dedicated vCPU / 32 GB) because cx53: project core
+limit (resource_limit_exceeded). Tried: …", returned as `note` by create.
+
+Every refusal of a create (also inside `resize`) is logged by the creds-service:
+`[compute] Hetzner refused <type> in <location> [<drone>] agent=<agent>: <code> (<kind>)`.
 
 Hetzner has no API for the project's resource limits. On a limit refusal the service counts
-the cores of **all** servers in the project (of the refused type's vCPU kind) and stores
-`providerLimit` in the ledger: the limit is at least that and below it + the refused type's
-cores. For 7 days `GET /offers` returns it with the current usage and marks every offer of
-that kind larger than the remaining headroom `overCoreLimit: true`. The fix is in the Hetzner
+the cores of **all** servers in the project (of the refused type's vCPU kind) and stores a
+`ProviderLimit` per vCPU kind in the ledger (`providerLimits`): the limit is at least that and
+below it + the refused type's cores; the refused types are kept in `refusedTypes`. For 7 days
+`GET /offers` returns them with the current usage and marks `overCoreLimit: true` on every refused
+type and every offer of that kind larger than the remaining headroom; a 403 for a named type
+says so ("don't retry it"). If the project's servers could not be listed, only `refusedTypes`
+is used (`coresInUse`/`maxCores` = -1). The fix is in the Hetzner
 console (project → Limits), not in hatchery.
 
 ### Booting machines survive a lost request
 
 The readiness probe of a new machine runs in the background, keyed by machine id, not as part
 of the HTTP request: if the request (or the agent) dies, the probe still finishes and marks the
-machine ready — or deletes it after `bootTimeoutSec`. A `create` (also `force_new`/`resize`)
+machine ready — or deletes it after `bootTimeoutSec`. A `create` (also `resize`)
 while the drone has a booting machine (not ready, not retiring) waits for it and returns it
 (`reused: true`) instead of creating a second one. After a restart of the service (e.g. a
 crash) `resumeBooting()` probes every never-ready machine again (the rest of its boot time,

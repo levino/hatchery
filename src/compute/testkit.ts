@@ -17,6 +17,9 @@ export const OFFERS: Offer[] = [
   { type: "ccx23", cores: 4, ramGb: 16, diskGb: 160, eurPerHour: 1, arch: "x86", cpuType: "dedicated" },
   { type: "cx43", cores: 8, ramGb: 16, diskGb: 160, eurPerHour: 0.03, arch: "x86", cpuType: "shared" },
   { type: "cx53", cores: 16, ramGb: 32, diskGb: 320, eurPerHour: 0.056, arch: "x86", cpuType: "shared" },
+  // Fallbacks of the default cx53 (same RAM); prices are made up for the tests.
+  { type: "cpx51", cores: 16, ramGb: 32, diskGb: 360, eurPerHour: 0.07, arch: "x86", cpuType: "shared" },
+  { type: "ccx33", cores: 8, ramGb: 32, diskGb: 240, eurPerHour: 0.12, arch: "x86", cpuType: "dedicated" },
   { type: "ccx63", cores: 48, ramGb: 192, diskGb: 960, eurPerHour: 5, arch: "x86", cpuType: "dedicated" },
 ];
 

@@ -37,7 +37,7 @@ test("projekt.md: template once, kept afterwards, replaced by --description", ()
     const md = readFileSync(p, "utf8");
     assert.match(md, /^---\nprojekt: demo\nrepos:/);
     assert.match(md, /  - o\/a\n  - o\/b/);
-    assert.match(md, /typ: cx43/);
+    assert.match(md, /typ: cx53/);
     writeFileSync(p, "mine\n");
     assert.equal(ensureProject("demo", ["o/a"], { home }), false);
     assert.equal(readFileSync(p, "utf8"), "mine\n");
