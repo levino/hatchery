@@ -80,7 +80,7 @@ cat > "$TMP/cfg/config.json" <<'EOF'
   "compute": {
     "tailnet": { "enabled": true, "headscaleUrl": "http://hs:8080", "user": "hatchery", "admins": ["hatchery@"] }
   },
-  "devices": { "ios": { "enabled": true, "host": "192.0.2.1", "user": "sim" } }
+  "devices": { "ios": { "enabled": true, "host": "127.0.0.1", "port": 1, "user": "sim" } }
 }
 EOF
 docker run --rm -v "$REPO":/app -v "$TMP/cfg":/cfg -w /cfg -e HOME=/tmp \
@@ -138,13 +138,15 @@ check "CLAUDE.md for agents" "docker exec -u node $ENV_C grep -q 'Do not install
 check "hatchery-compute skill installed" "docker exec -u node $ENV_C test -f /workspaces/worktrees/.claude/skills/hatchery-compute/SKILL.md"
 check "hatchery-compute MCP registered (user scope)" "docker exec -u node $ENV_C sh -c 'grep -q hatchery-compute-mcp /workspaces/worktrees/.claude/.claude.json'"
 check "env CLAUDE_CONFIG_DIR in ssh/login shells" "docker exec -u node $ENV_C bash -lc 'test \"\$CLAUDE_CONFIG_DIR\" = /workspaces/worktrees/.claude'"
-# devices.ios: opt-in per env; the VM (192.0.2.1, TEST-NET) is unreachable and there is no
-# host key, so a call is refused by the host, but the path drone → socket → host is real.
+# devices.ios: opt-in per env; the "VM" (port 1 in the creds container) refuses, but the path
+# env → devices.sock → host CA → certificate, and the pipe attempt, are real.
 check "devices.ios: the old per-drone key dir was removed at service start" "[ ! -e $SOCKDIR/hatchery-env-e2e/devices ]"
-check "devices.ios: no devices.sock before enable; hatchery-sim says so (exit 69)" "[ ! -e $SOCKDIR/hatchery-env-e2e/devices.sock ] && docker exec -u node $ENV_C sh -c 'hatchery-sim status 2>&1; echo exit=\$?' | tr '\\n' ' ' | grep -q 'not enabled for this drone.*exit=69'"
-check "devices.ios: no ssh_config include, no ios-dev alias" "docker exec $ENV_C sh -c '[ ! -e /etc/ssh/ssh_config.d/hatchery-devices.conf ] && [ ! -e /usr/local/bin/hatchery-devices-setup ]'"
+check "devices.ios: ssh_config for ios-dev and hatchery-ios installed; leftovers of earlier designs gone" "docker exec $ENV_C sh -c '[ -f /etc/ssh/ssh_config.d/hatchery-ios.conf ] && [ -x /usr/local/bin/hatchery-ios ] && [ ! -e /etc/ssh/ssh_config.d/hatchery-devices.conf ] && [ ! -e /usr/local/bin/hatchery-devices-setup ] && [ ! -e /usr/local/bin/hatchery-sim ]'"
+check "devices.ios: no devices.sock before enable; ssh ios-dev says so" "[ ! -e $SOCKDIR/hatchery-env-e2e/devices.sock ] && docker exec -u node $ENV_C sh -c 'ssh -o BatchMode=yes ios-dev true 2>&1; echo exit=\$?' | tr '\\n' ' ' | grep -q 'not enabled for this drone.*exit=255'"
 check "devices enable e2e ios" "cli devices enable e2e ios | grep -q 'ios enabled for hatchery-env-e2e' && grep -q '\"ios\":true' $SOCKDIR/hatchery-env-e2e.devices.json"
-check "devices.ios: devices.sock in the env; the host refuses without its key (exit 69)" "for i in \$(seq 1 20); do [ -S $SOCKDIR/hatchery-env-e2e/devices.sock ] && break; sleep 0.5; done; docker exec -u node $ENV_C sh -c 'hatchery-sim status 2>&1; echo exit=\$?' | tr '\\n' ' ' | grep -q 'host key .* is missing.*exit=69'"
+check "devices ca prints the CA public key; the CA is outside every drone mount" "cli devices ca | grep -q '^ssh-ed25519 .* hatchery-ios-ca$' && docker exec $ENV_C sh -c '! ls -aR /var/run/hatchery-sockets 2>/dev/null | grep -q ios_ca'"
+check "devices.ios: the env gets a certificate for its ephemeral key (key id = env)" "for i in \$(seq 1 20); do [ -S $SOCKDIR/hatchery-env-e2e/devices.sock ] && break; sleep 0.5; done; docker exec -u node $ENV_C sh -c 'hatchery-ios cert && ssh-keygen -L -f /dev/shm/hatchery-ios-\$(id -u)/id_ed25519-cert.pub' | grep -q 'Key ID: \"hatchery-env-e2e\"'"
+check "devices.ios: ssh ios-dev goes through the host to the (unreachable) VM" "docker exec -u node $ENV_C sh -c 'ssh -o BatchMode=yes ios-dev true 2>&1; true' | grep 'the macOS VM (127.0.0.1:1) is not reachable' >/dev/null"
 check "devices list" "cli devices list | grep -qx 'hatchery-env-e2e: ios'"
 check "devices disable e2e ios removes the socket" "cli devices disable e2e ios >/dev/null && [ ! -e $SOCKDIR/hatchery-env-e2e/devices.sock ] && [ ! -e $SOCKDIR/hatchery-env-e2e.devices.json ]"
 cli devices enable e2e ios >/dev/null

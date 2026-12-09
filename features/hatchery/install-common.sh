@@ -238,10 +238,17 @@ install -d -m 755 /usr/local/share/hatchery/skills/hatchery-compute
 install -m 644 "$HERE/skills/hatchery-compute/SKILL.md" /usr/local/share/hatchery/skills/hatchery-compute/SKILL.md
 
 
-# --- devices.ios: hatchery-sim, the iOS simulator VM (docs/devices.mdx) ---
-# A client for the drone's devices.sock, which the host creates only for drones
-# with iOS enabled (hatchery devices enable <drone> ios). No VM key, no ssh
-# config: the host makes the ssh call. Without the socket it says so.
-install -m 755 "$HERE/hatchery-sim.mjs" /usr/local/bin/hatchery-sim
-# Leftovers of the per-drone-key design (feature 1.16).
-rm -f /usr/local/bin/hatchery-devices-setup /etc/ssh/ssh_config.d/hatchery-devices.conf
+# --- devices.ios: ssh ios-dev, the macOS VM (docs/devices.mdx) ---
+# hatchery-ios gets a short-lived certificate for an ephemeral key from the
+# drone's devices.sock (the host creates it only for drones with iOS enabled:
+# hatchery devices enable <drone> ios) and is the ProxyCommand through it. No
+# long-lived VM key in the drone. Without the socket it says so.
+install -m 755 "$HERE/hatchery-ios.mjs" /usr/local/bin/hatchery-ios
+install -d -m 755 /etc/ssh/ssh_config.d
+install -m 644 "$HERE/hatchery-ios.ssh_config" /etc/ssh/ssh_config.d/hatchery-ios.conf
+# Debian's /etc/ssh/ssh_config includes ssh_config.d; make sure ours is read.
+if [ -f /etc/ssh/ssh_config ] && ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/ssh_config\.d/' /etc/ssh/ssh_config; then
+  { echo "Include /etc/ssh/ssh_config.d/*.conf"; cat /etc/ssh/ssh_config; } > /etc/ssh/ssh_config.hatchery-tmp && mv /etc/ssh/ssh_config.hatchery-tmp /etc/ssh/ssh_config
+fi
+# Leftovers of earlier designs: per-drone keys (1.16), the socket-run client (never released).
+rm -f /usr/local/bin/hatchery-devices-setup /etc/ssh/ssh_config.d/hatchery-devices.conf /usr/local/bin/hatchery-sim

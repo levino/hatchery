@@ -1,0 +1,21 @@
+# hatchery devices.ios (docs/devices.mdx): `ssh ios-dev` = the macOS VM, as user
+# sim, through this drone's devices.sock. Works only after the host ran
+#   hatchery devices enable <drone> ios
+# The key lives on tmpfs and the certificate is valid for about an hour;
+# hatchery-ios renews it on every use. Work only in /Users/sim/work/<drone>.
+# The Match only runs the helper (key + certificate fresh before ssh reads them).
+# HATCHERY_DRONE comes from ~/.ssh/hatchery-ios.conf, which the helper writes and
+# includes from ~/.ssh/config (a system file may not include from ~).
+Match host ios-dev exec "/usr/local/bin/hatchery-ios cert --quiet"
+Host ios-dev
+  User sim
+  ProxyCommand /usr/local/bin/hatchery-ios proxy
+  IdentityFile /dev/shm/hatchery-ios-%i/id_ed25519
+  CertificateFile /dev/shm/hatchery-ios-%i/id_ed25519-cert.pub
+  IdentitiesOnly yes
+  ForwardAgent no
+  ForwardX11 no
+  HostKeyAlias hatchery-ios-dev
+  UserKnownHostsFile ~/.ssh/hatchery-ios-known_hosts
+  StrictHostKeyChecking accept-new
+  ServerAliveInterval 30

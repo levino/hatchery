@@ -1,32 +1,29 @@
 /**
  * devices.ios host side: config, the per-drone opt-in, cleanup of the old
- * per-drone key dirs, argument checks and encoding, the management routes, and
- * devices/ios/install.sh's authorized_keys step. The socket path end to end is
- * in socket.test.ts; real ssh in tests/devices/run-ios-live.sh.
+ * per-drone key dirs, the management routes and the CA (real ssh-keygen). The
+ * socket end to end is in socket.test.ts; real ssh and sshd (install.sh) in
+ * tests/devices/run-ios-live.sh.
  */
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  encodeArg,
+  BadRequest,
+  IosCa,
   isDeviceEnabled,
   listDroneDevices,
   loadDevicesConfig,
+  parsePublicKey,
   readDroneDevices,
-  remoteCommand,
   removeLegacyDeviceDirs,
   setDroneDevice,
-  sshArgs,
-  validateArgs,
 } from "./ios.ts";
 import { handleDevicesManagement, type DevicesAdmin } from "./management.ts";
 
-const ROOT = resolve(import.meta.dirname, "../..");
-const INSTALL = join(ROOT, "devices/ios/install.sh");
 
 let dir: string;
 beforeEach(() => {
@@ -35,22 +32,16 @@ beforeEach(() => {
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("loadDevicesConfig", () => {
-  test("absent / null → off; defaults; manageKey under <socketDir>/_devices; old keys ignored", () => {
+  test("absent / null → off; defaults; CA under <socketDir>/_devices; keys of earlier designs ignored", () => {
     assert.deepEqual(loadDevicesConfig(undefined, "/s"), { ios: null });
     assert.deepEqual(loadDevicesConfig({}, "/s"), { ios: null });
-    const c = loadDevicesConfig({ ios: { enabled: true, host: "100.64.0.15", hostAlias: "ios-dev", syncIntervalSec: 600 } }, "/s").ios!;
-    assert.deepEqual(c, {
-      enabled: true,
-      host: "100.64.0.15",
-      port: 22,
-      user: "sim",
-      manageKey: "/s/_devices/ios_manage_ed25519",
-      maxConcurrent: 4,
-      callTimeoutSec: 1800,
-      reapIntervalSec: 600,
-    });
+    const c = loadDevicesConfig(
+      { ios: { enabled: true, host: "100.64.0.15", hostAlias: "ios-dev", syncIntervalSec: 600, manageKey: "/k", maxConcurrent: 4, callTimeoutSec: 9 } },
+      "/s",
+    ).ios!;
+    assert.deepEqual(c, { enabled: true, host: "100.64.0.15", port: 22, user: "sim", caKey: "/s/_devices/ios_ca", certValidityMin: 60, maxConnections: 8 });
     assert.equal(loadDevicesConfig({ ios: { host: "x" } }, "/s").ios!.enabled, false, "enabled must be true explicitly");
-    assert.equal(loadDevicesConfig({ ios: { enabled: true, host: "h", manageKey: "k/m" } }, "/s").ios!.manageKey, "/s/k/m");
+    assert.equal(loadDevicesConfig({ ios: { enabled: true, host: "h", caKey: "k/ca" } }, "/s").ios!.caKey, "/s/k/ca");
   });
 
   test("invalid values are refused", () => {
@@ -59,8 +50,8 @@ describe("loadDevicesConfig", () => {
     assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "-oProxyCommand=x" } }, "/s"), /ios.host is invalid/);
     assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", user: "Root;x" } }, "/s"), /ios.user is invalid/);
     assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", port: 0 } }, "/s"), /ios.port must be/);
-    assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", maxConcurrent: 0 } }, "/s"), /maxConcurrent/);
-    assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", callTimeoutSec: 1 } }, "/s"), /callTimeoutSec/);
+    assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", certValidityMin: 2 } }, "/s"), /certValidityMin/);
+    assert.throws(() => loadDevicesConfig({ ios: { enabled: true, host: "h", maxConnections: 0 } }, "/s"), /maxConnections/);
   });
 });
 
@@ -111,42 +102,6 @@ describe("removeLegacyDeviceDirs", () => {
     assert.ok(existsSync(join(dir, "_devices/devices")), "only drone dirs");
     assert.deepEqual(removeLegacyDeviceDirs(dir), [], "idempotent");
     assert.deepEqual(removeLegacyDeviceDirs(join(dir, "missing")), []);
-  });
-});
-
-describe("arguments", () => {
-  test("validateArgs: subcommand allow-list, sizes, types", () => {
-    assert.deepEqual(validateArgs(["open", "http://x/", "--shot", "-"]), ["open", "http://x/", "--shot", "-"]);
-    for (const [v, re] of [
-      [[], /no subcommand/],
-      ["status", /no subcommand/],
-      [["reap"], /unknown subcommand "reap"/],
-      [["sh", "-c", "id"], /unknown subcommand/],
-      [["status", 1], /must be strings/],
-      [["open", "a\0b"], /NUL/],
-      [["open", "x".repeat(4097)], /longer than 4096/],
-      [Array(33).fill("status"), /at most 32/],
-    ] as const) {
-      assert.throws(() => validateArgs(v), re as RegExp, JSON.stringify(v).slice(0, 40));
-    }
-  });
-
-  test("encoding: one safe word per argument, lossless; drone name checked", () => {
-    for (const a of ["", "status", "http://x/?a=1&b=2 3", "$(id)`id`;'\"\n", "ü€😀"]) {
-      const w = encodeArg(a);
-      assert.match(w, /^x[A-Za-z0-9+/=]*$/);
-      assert.equal(Buffer.from(w.slice(1), "base64").toString("utf8"), a);
-    }
-    assert.deepEqual(remoteCommand("hatchery-org-app", ["status"]), ["run", "hatchery-org-app", "xc3RhdHVz"]);
-    assert.throws(() => remoteCommand("Evil;x", ["status"]), /invalid drone name/);
-  });
-
-  test("sshArgs: host key only, batch mode, accept-new into the host's known_hosts, -- before the host", () => {
-    const cfg = loadDevicesConfig({ ios: { enabled: true, host: "100.64.0.15" } }, "/s").ios!;
-    const a = sshArgs(cfg, "/s/_devices/known_hosts", ["run", "d", "x"]);
-    assert.deepEqual(a.slice(0, 2), ["-i", "/s/_devices/ios_manage_ed25519"]);
-    for (const o of ["IdentitiesOnly=yes", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "UserKnownHostsFile=/s/_devices/known_hosts"]) assert.ok(a.includes(o), o);
-    assert.deepEqual(a.slice(-5), ["--", "100.64.0.15", "run", "d", "x"]);
   });
 });
 
@@ -228,49 +183,70 @@ describe("management routes", () => {
   });
 });
 
-describe("install.sh --keys-only (authorized_keys on the VM)", () => {
-  const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEY0000000000000000000000000000000000";
-  const LINE = `restrict,command="/usr/local/bin/hatchery-sim-shell" ${KEY} hatchery-host`;
-  const run = (ak: string, ...args: string[]) => {
-    const r = spawnSync("sh", [INSTALL, "--keys-only", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, HATCHERY_SIM_AUTHORIZED_KEYS: ak } });
-    return { code: r.status, out: r.stdout, err: r.stderr };
+describe("the CA (real ssh-keygen)", () => {
+  const keygen = (path: string) => {
+    const r = spawnSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "drone-key", "-f", path]);
+    assert.equal(r.status, 0, r.stderr?.toString());
+    return readFileSync(`${path}.pub`, "utf8");
   };
 
-  test("the old file (9 drone keys, management key, a hand-made key) becomes exactly the host key line; backup kept", () => {
-    const ak = join(dir, "authorized_keys");
-    const old = [
-      'restrict,command="/usr/local/bin/hatchery-sim-keys" ssh-ed25519 AAAAMANAGE hatchery-manage',
-      "restrict ssh-ed25519 AAAAHANDMADE levin@contro-code",
-      ...Array.from({ length: 9 }, (_, i) => `restrict,command="/usr/local/bin/hatchery-sim-shell hatchery-d${i}" ssh-ed25519 AAAAD${i} hatchery-drone:hatchery-d${i}`),
-    ];
-    writeFileSync(ak, old.join("\n") + "\n\n");
-    const r = run(ak, KEY + " comment");
-    assert.equal(r.code, 0, r.err);
-    assert.equal(readFileSync(ak, "utf8"), LINE + "\n");
-    assert.match(r.out, /removed 11 other line\(s\)/);
-    assert.match(r.out, /removed: levin@contro-code/);
-    assert.match(r.out, /removed: hatchery-drone:hatchery-d8/);
-    const bak = readdirSync(dir).filter((f) => f.startsWith("authorized_keys.bak-"));
-    assert.equal(bak.length, 1);
-    assert.equal(readFileSync(join(dir, bak[0]), "utf8"), old.join("\n") + "\n\n");
-    const again = run(ak, KEY);
-    assert.match(again.out, /already only the hatchery host key/);
+  test("ensure creates the CA once (0600 key, public key); half a CA is reported, not overwritten", async () => {
+    const logs: string[] = [];
+    const cfg = loadDevicesConfig({ ios: { enabled: true, host: "h" } }, dir).ios!;
+    const ca = new IosCa({ cfg, socketDir: dir, log: (m) => logs.push(m) });
+    assert.equal(ca.publicKey(), null);
+    assert.match(ca.unavailable()!, /missing/);
+    assert.equal(await ca.ensure(), null);
+    assert.match(ca.publicKey()!, /^ssh-ed25519 \S+ hatchery-ios-ca$/);
+    assert.equal(statSync(cfg.caKey).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dir, "_devices")).mode & 0o777, 0o700);
+    const pub = ca.publicKey();
+    assert.equal(await ca.ensure(), null);
+    assert.equal(ca.publicKey(), pub, "not regenerated");
+    assert.equal(logs.filter((l) => l.startsWith("created the CA")).length, 1);
+    rmSync(`${cfg.caKey}.pub`);
+    assert.match((await ca.ensure())!, /half a CA/);
+    assert.ok(existsSync(cfg.caKey));
   });
 
-  test("no key argument: reuses the key of the old management line (or a previous install); none → error", () => {
-    const ak = join(dir, "authorized_keys");
-    writeFileSync(ak, `restrict,command="/usr/local/bin/hatchery-sim-keys" ${KEY} hatchery-manage\nrestrict ssh-ed25519 AAAAX x\n`);
-    assert.equal(run(ak).code, 0);
-    assert.equal(readFileSync(ak, "utf8"), LINE + "\n");
-    assert.equal(run(ak).code, 0);
-    const empty = join(dir, "empty");
-    writeFileSync(empty, "");
-    const r = run(empty);
-    assert.equal(r.code, 1);
-    assert.match(r.err, /no hatchery host key given/);
-    for (const bad of ["ssh-rsa AAAA", "ssh-ed25519", 'ssh-ed25519 AAAA"x']) {
-      assert.equal(run(empty, bad).code, 1, bad);
+  test("sign: principal sim, key id = the drone, ~1 h, only pty + port forwarding; logged", async () => {
+    const logs: string[] = [];
+    const cfg = loadDevicesConfig({ ios: { enabled: true, host: "h" } }, dir).ios!;
+    const ca = new IosCa({ cfg, socketDir: dir, log: (m) => logs.push(m) });
+    await ca.ensure();
+    const pub = keygen(join(dir, "k"));
+    const c = await ca.sign("hatchery-org-app", pub);
+    assert.equal(c.drone, "hatchery-org-app");
+    assert.equal(c.keyId, "hatchery-org-app");
+    assert.equal(c.user, "sim");
+    assert.equal(c.workDir, "/Users/sim/work/hatchery-org-app");
+    assert.equal(c.fingerprint, parsePublicKey(pub).fingerprint);
+    assert.ok(Math.abs(Date.parse(c.validBefore) - Date.now() - 60 * 60_000) < 5_000);
+    writeFileSync(join(dir, "k-cert.pub"), c.certificate + "\n");
+    const info = spawnSync("ssh-keygen", ["-L", "-f", join(dir, "k-cert.pub")]).stdout.toString();
+    assert.match(info, /Type: ssh-ed25519-cert-v01@openssh.com user certificate/);
+    assert.match(info, /Key ID: "hatchery-org-app"/);
+    assert.match(info, new RegExp(`Serial: ${c.serial}`));
+    assert.match(info, /Principals: \n\s+sim\n/);
+    assert.match(info, /Extensions: \n\s+permit-port-forwarding\n\s+permit-pty\n/);
+    assert.doesNotMatch(info, /agent-forwarding|X11|user-rc/);
+    const caFpr = parsePublicKey(ca.publicKey()!).fingerprint;
+    assert.ok(info.includes(`Signing CA: ED25519 ${caFpr}`), info);
+    assert.ok(logs.some((l) => l.startsWith(`certificate for hatchery-org-app: serial ${c.serial}, key ${c.fingerprint}, principal sim, valid until`)));
+    const c2 = await ca.sign("hatchery-org-app", pub);
+    assert.notEqual(c2.serial, c.serial, "serials are unique");
+    assert.deepEqual(readdirSync(join(dir, "_devices", "tmp")), [], "no temp files left");
+  });
+
+  test("only ed25519 public keys; bad drone names refused", async () => {
+    const cfg = loadDevicesConfig({ ios: { enabled: true, host: "h" } }, dir).ios!;
+    const ca = new IosCa({ cfg, socketDir: dir });
+    await ca.ensure();
+    const pub = keygen(join(dir, "k"));
+    for (const bad of [undefined, 42, "", "ssh-rsa AAAAB3NzaC1yc2E", "ssh-ed25519 AAAA", pub + "\nssh-ed25519 x", ca.publicKey()!.replace(/AAAA/, "AAAB"), "x".repeat(500)]) {
+      await assert.rejects(ca.sign("hatchery-org-app", bad), BadRequest, String(bad));
     }
-    assert.equal(readFileSync(empty, "utf8"), "");
+    await assert.rejects(ca.sign("../etc", pub), BadRequest);
+    assert.equal(parsePublicKey(pub.trim()).key, pub.trim().split(" ").slice(0, 2).join(" "));
   });
 });

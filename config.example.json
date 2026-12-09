@@ -46,8 +46,8 @@
       "enabled": true,
       "host": "100.64.0.15",
       "user": "sim",
-      "maxConcurrent": 4,
-      "callTimeoutSec": 1800
+      "certValidityMin": 60,
+      "maxConnections": 8
     }
   }
 }

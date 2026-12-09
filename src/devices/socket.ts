@@ -1,260 +1,209 @@
 /**
- * devices.sock: the drone's only way to the iOS simulator VM (docs/devices.mdx).
+ * devices.sock: a drone's way to the macOS VM (docs/devices.mdx).
  *
  * HTTP over a per-drone Unix socket at <socketDir>/<drone>/devices.sock (in the
  * drone /var/run/hatchery-sockets/devices.sock), created only for drones with
- * iOS enabled. One route:
+ * iOS enabled. Two routes, used by the drone's helper (hatchery-ios):
  *
- *   POST /ios/run    request body and response body are frame streams
- *
- * Frame = 1 byte type, 4 bytes length (big endian), payload.
- *   request:  'A' argv as a JSON array of strings (first frame, required)
- *             'I' stdin bytes; the end of the request body is EOF on stdin
- *   response: 'O' stdout bytes, 'E' stderr bytes, 'X' {"code": n} (last frame)
- * Refusals before anything runs are plain JSON {error} with 400/403/404/405/
- * 429/503. Both directions stream, so binary output (`shot -`, `record stop -`)
- * and calls that take minutes (boot waiting for a free slot) work.
+ *   POST /ios/cert     {"publicKey": "ssh-ed25519 …"} → IssuedCert (ios.ts):
+ *                      a short-lived certificate for principal `sim`, key id =
+ *                      this drone
+ *   GET  /ios/connect  with "Connection: Upgrade", "Upgrade: hatchery-tcp":
+ *                      101, then the connection is a raw pipe to the VM's sshd
+ *                      (the drone's ProxyCommand). Opening and closing is logged.
  *
  * The drone is identified by which socket the request arrived on, never by
- * anything in the request.
+ * anything in the request. Refusals are JSON {error} with 400/403/404/405/413/
+ * 429/502/503.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { connect, type Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { BadCall, isDeviceEnabled, validateArgs, type IosSim } from "./ios.ts";
+import { BadRequest, isDeviceEnabled, type IosCa } from "./ios.ts";
 
-export const FRAMES_TYPE = "application/x-hatchery-frames";
-export const T_ARGS = 0x41; // A
-export const T_STDIN = 0x49; // I
-export const T_STDOUT = 0x4f; // O
-export const T_STDERR = 0x45; // E
-export const T_EXIT = 0x58; // X
-/** Exit codes the host itself produces. */
-export const EXIT_TIMEOUT = 124;
-export const EXIT_UNREACHABLE = 255;
-const MAX_FRAME = 1024 * 1024;
-const ARGS_WAIT_MS = 30_000;
-
-export function frame(type: number, payload: Buffer | string): Buffer {
-  const p = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-  const h = Buffer.alloc(5);
-  h[0] = type;
-  h.writeUInt32BE(p.length, 1);
-  return Buffer.concat([h, p]);
-}
-
-export interface Frame {
-  type: number;
-  payload: Buffer;
-}
-
-/** Splits a byte stream into frames, across chunk boundaries. */
-export class FrameDecoder {
-  private buf: Buffer = Buffer.alloc(0);
-  push(chunk: Buffer): Frame[] {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
-    const out: Frame[] = [];
-    while (this.buf.length >= 5) {
-      const len = this.buf.readUInt32BE(1);
-      if (len > MAX_FRAME) throw new Error(`frame of ${len} bytes is too large`);
-      if (this.buf.length < 5 + len) break;
-      out.push({ type: this.buf[0], payload: this.buf.subarray(5, 5 + len) });
-      this.buf = this.buf.subarray(5 + len);
-    }
-    return out;
-  }
-  get pending(): number {
-    return this.buf.length;
-  }
-}
+export const UPGRADE_PROTOCOL = "hatchery-tcp";
+const MAX_BODY = 4096;
+const CONNECT_TIMEOUT_MS = 10_000;
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   if (res.headersSent || res.destroyed) return;
   const data = JSON.stringify(body);
-  // No "Connection: close": the client may still be sending stdin; closing now
-  // would turn this answer into EPIPE on its side. The rest of the body is drained.
   res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) });
   res.end(data);
 }
 
+/** A refusal on a raw (upgrade) socket: a complete HTTP response, then close. */
+function refuseRaw(sock: Duplex, status: number, reason: string, error: string): void {
+  const data = JSON.stringify({ error });
+  try {
+    sock.end(
+      `HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(data)}\r\nConnection: close\r\n\r\n${data}`,
+    );
+  } catch {
+    sock.destroy();
+  }
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let size = 0;
+    // Too large: keep reading (and dropping) so the client gets the 413, not a reset.
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size <= MAX_BODY) body += c;
+    });
+    req.on("end", () => (size > MAX_BODY ? reject(Object.assign(new Error("body too large"), { status: 413 })) : resolve(body)));
+    req.on("error", reject);
+  });
+}
+
 export interface DevicesSocketOptions {
   socketDir: string;
-  ios: IosSim;
+  ca: IosCa;
+  /** Opens the TCP connection to the VM; injectable for tests. */
+  connectVm?: () => Socket;
+}
+
+interface Tunnel {
+  client: Duplex;
+  vm: Socket;
 }
 
 export class DevicesSocketManager {
   private readonly socketDir: string;
-  private readonly ios: IosSim;
+  private readonly ca: IosCa;
+  private readonly connectVm: () => Socket;
   private readonly servers = new Map<string, Server>();
-  private readonly active = new Map<string, number>();
+  private readonly tunnels = new Map<string, Set<Tunnel>>();
+  private nextId = 1;
 
   constructor(o: DevicesSocketOptions) {
     this.socketDir = o.socketDir;
-    this.ios = o.ios;
+    this.ca = o.ca;
+    this.connectVm = o.connectVm ?? (() => connect({ host: o.ca.cfg.host, port: o.ca.cfg.port, allowHalfOpen: true }));
   }
 
   socketPath(drone: string): string {
     return join(this.socketDir, drone, "devices.sock");
   }
 
-  running(drone: string): number {
-    return this.active.get(drone) ?? 0;
+  /** Open ssh pipes of a drone. */
+  open(drone: string): number {
+    return this.tunnels.get(drone)?.size ?? 0;
   }
 
-  private async handle(drone: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const path = new URL(req.url ?? "/", "http://localhost").pathname;
-    if (path !== "/ios/run") {
-      req.resume();
-      return sendJson(res, 404, { error: `no such endpoint: ${req.method} ${path}` });
-    }
-    if (req.method !== "POST") {
-      req.resume();
-      res.setHeader("Allow", "POST");
-      return sendJson(res, 405, { error: `method ${req.method} not allowed on ${path}` });
-    }
-    // The socket only exists while enabled; checked again in case it was just disabled.
+  private refusal(drone: string): { status: number; reason: string; error: string } | null {
     if (!isDeviceEnabled(this.socketDir, drone, "ios")) {
-      req.resume();
-      return sendJson(res, 403, { error: `iOS is not enabled for this drone (on the host: hatchery devices enable ${drone} ios)` });
+      return { status: 403, reason: "Forbidden", error: `iOS is not enabled for this drone (on the host: hatchery devices enable ${drone} ios)` };
     }
-    const problem = this.ios.unavailable();
-    if (problem) {
-      req.resume();
-      this.ios.log(`${drone} refused: ${problem}`);
-      return sendJson(res, 503, { error: `the iOS VM is not set up on the host: ${problem}` });
-    }
+    const problem = this.ca.unavailable();
+    if (problem) return { status: 503, reason: "Service Unavailable", error: `the host cannot issue certificates: ${problem}; tell the user` };
+    return null;
+  }
 
-    // Read until the args frame; everything after it is stdin.
-    const decoder = new FrameDecoder();
-    const early: Buffer[] = [];
-    let args: string[];
+  async handle(drone: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const path = (req.url ?? "/").split("?")[0];
+    if (path === "/ios/connect") {
+      return sendJson(res, 400, { error: `GET /ios/connect needs "Connection: Upgrade" and "Upgrade: ${UPGRADE_PROTOCOL}" (use hatchery-ios proxy)` });
+    }
+    if (path !== "/ios/cert") return sendJson(res, 404, { error: "unknown path (POST /ios/cert, GET /ios/connect)" });
+    if (req.method !== "POST") return sendJson(res, 405, { error: "use POST" });
+    const refused = this.refusal(drone);
+    if (refused) {
+      this.ca.log(`certificate for ${drone} refused: ${refused.error}`);
+      return sendJson(res, refused.status, { error: refused.error });
+    }
+    let body: Record<string, unknown>;
     try {
-      args = await new Promise<string[]>((resolve, reject) => {
-        const t = setTimeout(() => done(new BadCall("no arguments received")), ARGS_WAIT_MS);
-        const done = (err: Error | null, v?: string[]) => {
-          clearTimeout(t);
-          // Paused until the stdin listeners below are attached, so nothing is lost.
-          req.pause();
-          req.off("data", onData);
-          req.off("end", onEnd);
-          if (err) reject(err);
-          else resolve(v!);
-        };
-        const onData = (c: Buffer) => {
-          let frames: Frame[];
-          try {
-            frames = decoder.push(c);
-          } catch (err) {
-            return done(new BadCall(err instanceof Error ? err.message : String(err)));
-          }
-          if (!frames.length) return;
-          const [first, ...rest] = frames;
-          if (first.type !== T_ARGS) return done(new BadCall("the first frame must carry the arguments"));
-          let v: unknown;
-          try {
-            v = JSON.parse(first.payload.toString("utf8"));
-          } catch {
-            return done(new BadCall("arguments are not valid JSON"));
-          }
-          for (const f of rest) if (f.type === T_STDIN) early.push(f.payload);
-          try {
-            done(null, validateArgs(v));
-          } catch (err) {
-            done(err as Error);
-          }
-        };
-        const onEnd = () => done(new BadCall("request ended before the arguments"));
-        req.on("data", onData);
-        req.on("end", onEnd);
-      });
+      const v = JSON.parse((await readBody(req)) || "{}");
+      if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object");
+      body = v as Record<string, unknown>;
     } catch (err) {
-      req.resume();
-      return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      const status = (err as { status?: number }).status === 413 ? 413 : 400;
+      return sendJson(res, status, { error: status === 413 ? "body too large" : 'body must be JSON {"publicKey": "ssh-ed25519 …"}' });
+    }
+    try {
+      sendJson(res, 200, await this.ca.sign(drone, body.publicKey));
+    } catch (err) {
+      if (err instanceof BadRequest) return sendJson(res, 400, { error: err.message });
+      this.ca.log(`certificate for ${drone} failed: ${err instanceof Error ? err.message : String(err)}`);
+      return sendJson(res, 503, { error: "the host could not sign the key; the host log has details" });
+    }
+  }
+
+  handleUpgrade(drone: string, req: IncomingMessage, client: Duplex, head: Buffer): void {
+    const path = (req.url ?? "/").split("?")[0];
+    if (path !== "/ios/connect") return refuseRaw(client, 404, "Not Found", "unknown path (GET /ios/connect)");
+    if ((req.headers.upgrade ?? "").toLowerCase() !== UPGRADE_PROTOCOL) {
+      return refuseRaw(client, 400, "Bad Request", `Upgrade must be ${UPGRADE_PROTOCOL}`);
+    }
+    const refused = this.refusal(drone);
+    if (refused) {
+      this.ca.log(`ssh to the VM for ${drone} refused: ${refused.error}`);
+      return refuseRaw(client, refused.status, refused.reason, refused.error);
+    }
+    const max = this.ca.cfg.maxConnections;
+    if (this.open(drone) >= max) {
+      this.ca.log(`ssh to the VM for ${drone} refused: ${max} connections already open`);
+      return refuseRaw(client, 429, "Too Many Requests", `this drone already has ${max} ssh connections to the VM open; close one`);
     }
 
-    const sub = args[0];
-    if (this.running(drone) >= this.ios.cfg.maxConcurrent) {
-      req.resume();
-      this.ios.log(`${drone} ${sub} refused: ${this.ios.cfg.maxConcurrent} calls already running`);
-      return sendJson(res, 429, { error: `this drone already has ${this.ios.cfg.maxConcurrent} simulator calls running; wait for one to finish` });
-    }
-    this.active.set(drone, this.running(drone) + 1);
-    const t0 = Date.now();
-    let outBytes = 0;
-    let timedOut = false;
-    let aborted = false;
-    let finished = false;
-    let spawnError = "";
-
-    res.writeHead(200, { "Content-Type": FRAMES_TYPE, "Cache-Control": "no-store" });
-    res.flushHeaders(); // the client knows at once that the call runs (boot may print nothing for a minute)
-    const write = (type: number, data: Buffer, src: NodeJS.ReadableStream | null) => {
-      if (res.destroyed) return;
-      if (!res.write(frame(type, data)) && src) {
-        src.pause();
-        res.once("drain", () => src.resume());
+    const id = this.nextId++;
+    const vm = this.connectVm();
+    const t: Tunnel = { client, vm };
+    let set = this.tunnels.get(drone);
+    if (!set) this.tunnels.set(drone, (set = new Set()));
+    set.add(t);
+    const started = Date.now();
+    let up = 0;
+    let down = 0;
+    let connected = false;
+    let closed = false;
+    const timer = setTimeout(() => vm.destroy(new Error(`no connection within ${CONNECT_TIMEOUT_MS / 1000} s`)), CONNECT_TIMEOUT_MS);
+    const forget = () => {
+      closed = true;
+      clearTimeout(timer);
+      set!.delete(t);
+      if (set!.size === 0) this.tunnels.delete(drone);
+    };
+    const finish = (why: string) => {
+      if (closed) return;
+      forget();
+      client.destroy();
+      vm.destroy();
+      if (connected) {
+        const secs = Math.round((Date.now() - started) / 1000);
+        this.ca.log(`ssh #${id} for ${drone} closed after ${secs}s (to VM ${up}B, from VM ${down}B)${why ? ` (${why})` : ""}`);
       }
     };
 
-    const child = this.ios.start(drone, args);
-    const killTimer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 5000).unref();
-    }, this.ios.cfg.callTimeoutSec * 1000);
-
-    child.stdin?.on("error", () => {}); // EPIPE when the remote side does not read stdin
-    for (const b of early) child.stdin?.write(b);
-    req.on("data", (c: Buffer) => {
-      let frames: Frame[] = [];
-      try {
-        frames = decoder.push(c);
-      } catch {
-        child.stdin?.end();
-        return;
+    vm.once("connect", () => {
+      clearTimeout(timer);
+      connected = true;
+      this.ca.log(`ssh #${id} for ${drone} open (${this.open(drone)}/${max})`);
+      client.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: ${UPGRADE_PROTOCOL}\r\nConnection: Upgrade\r\n\r\n`);
+      if (head.length) {
+        up += head.length;
+        vm.write(head);
       }
-      for (const f of frames) if (f.type === T_STDIN && child.stdin?.writable) child.stdin.write(f.payload);
+      client.on("data", (d: Buffer) => (up += d.length));
+      vm.on("data", (d: Buffer) => (down += d.length));
+      client.pipe(vm);
+      vm.pipe(client);
     });
-    req.on("end", () => child.stdin?.end());
-    if (req.readableEnded) child.stdin?.end();
-    req.resume();
-
-    child.stdout?.on("data", (d: Buffer) => {
-      outBytes += d.length;
-      write(T_STDOUT, d, child.stdout);
+    vm.once("error", (err) => {
+      if (connected) return finish(err.message);
+      if (closed) return;
+      forget();
+      this.ca.log(`ssh to the VM for ${drone} failed: ${err.message}`);
+      refuseRaw(client, 502, "Bad Gateway", `the macOS VM (${this.ca.cfg.host}:${this.ca.cfg.port}) is not reachable: ${err.message}; try again later or tell the user`);
     });
-    child.stderr?.on("data", (d: Buffer) => write(T_STDERR, d, child.stderr));
-    res.on("close", () => {
-      if (finished) return;
-      aborted = true;
-      child.kill("SIGTERM");
-    });
-    child.on("error", (err) => {
-      spawnError = err.message;
-    });
-    child.on("close", (code, signal) => {
-      clearTimeout(killTimer);
-      finished = true;
-      this.active.set(drone, Math.max(0, this.running(drone) - 1));
-      if (this.running(drone) === 0) this.active.delete(drone);
-      let exit = typeof code === "number" ? code : EXIT_UNREACHABLE;
-      let note = "";
-      if (timedOut) {
-        exit = EXIT_TIMEOUT;
-        note = `hatchery: the call ran longer than ${this.ios.cfg.callTimeoutSec} s and was stopped\n`;
-      } else if (spawnError) {
-        exit = EXIT_UNREACHABLE;
-        note = `hatchery: could not start ssh on the host: ${spawnError}\n`;
-      } else if (exit === EXIT_UNREACHABLE) {
-        note = `hatchery: the iOS VM (${this.ios.cfg.host}) was not reached or refused the call (ssh exit 255); try again later or tell the user\n`;
-      }
-      if (note) write(T_STDERR, Buffer.from(note), null);
-      write(T_EXIT, Buffer.from(JSON.stringify({ code: exit })), null);
-      if (!res.destroyed) res.end();
-      const secs = ((Date.now() - t0) / 1000).toFixed(1);
-      const how = timedOut ? " (timeout)" : aborted ? " (client went away)" : signal ? ` (${signal})` : "";
-      this.ios.log(`${drone} ${sub} exit ${exit} ${secs}s out ${outBytes}B${how}`);
-    });
+    client.on("error", () => finish("drone side error"));
+    vm.on("close", () => (connected ? finish("") : undefined));
+    client.on("close", () => finish(""));
   }
 
   createSocket(drone: string): void {
@@ -271,21 +220,33 @@ export class DevicesSocketManager {
         sendJson(res, 500, { error: "internal error in the devices service; the host log has details" });
       });
     });
+    server.on("upgrade", (req: IncomingMessage, sock: Duplex, head: Buffer) => {
+      try {
+        this.handleUpgrade(drone, req, sock, head);
+      } catch (err) {
+        console.error(`[devices.ios] ${drone} connect failed:`, err);
+        sock.destroy();
+      }
+    });
     server.on("error", (err) => console.error(`[devices.ios] devices.sock failed [${drone}]:`, err.message));
-    // Calls stream for as long as callTimeoutSec; the per-call timer enforces it.
-    server.requestTimeout = 0;
     server.headersTimeout = 60_000;
-    server.timeout = 0;
+    server.requestTimeout = 60_000;
     server.keepAliveTimeout = 5_000;
     server.listen(path, () => {
       chmodSync(path, 0o666);
-      this.ios.log(`devices.sock ready [${drone}]`);
+      this.ca.log(`devices.sock ready [${drone}]`);
     });
     this.servers.set(drone, server);
   }
 
+  /** Removes the socket and cuts the drone's open ssh connections. */
   removeSocket(drone: string): void {
     const server = this.servers.get(drone);
+    const open = [...(this.tunnels.get(drone) ?? [])];
+    for (const t of open) {
+      t.client.destroy();
+      t.vm.destroy();
+    }
     if (!server) {
       // A socket file left by an earlier run of the service (drone disabled meanwhile).
       try {
@@ -299,7 +260,7 @@ export class DevicesSocketManager {
     try {
       unlinkSync(this.socketPath(drone));
     } catch {}
-    this.ios.log(`devices.sock removed [${drone}]`);
+    this.ca.log(`devices.sock removed [${drone}]${open.length ? `, ${open.length} open ssh connection(s) cut` : ""}`);
   }
 
   has(drone: string): boolean {

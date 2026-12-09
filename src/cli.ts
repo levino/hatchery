@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --experimental-strip-types
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve, basename, join } from "node:path";
 import { Command } from "commander";
 import { loadConfig } from "./config.ts";
@@ -34,7 +34,7 @@ import type { ReapReport } from "./compute/reaper.ts";
 import { registerEnvCommands } from "./env/env.ts";
 import { envName, listProjects, PROJECT_RE } from "./env/project.ts";
 import { aclSnippet, loadTailnetConfig } from "./compute/tailnet.ts";
-import { listDroneDevices, parseDeviceKind, readDroneDevices } from "./devices/ios.ts";
+import { listDroneDevices, loadDevicesConfig, parseDeviceKind, readDroneDevices } from "./devices/ios.ts";
 import type { DevicesResult } from "./devices/management.ts";
 
 /** Resolve a CLI argument to the drone name, handling local paths, org/repo, and host/org/repo. */
@@ -416,7 +416,7 @@ repoCmd
 
 // --- devices: iOS simulator VM per drone, opt-in (docs/devices.mdx) ---
 
-const devicesCmd = program.command("devices").description("Devices a drone may use (ios: the iOS simulator VM)");
+const devicesCmd = program.command("devices").description("Devices a drone may use (ios: ssh to the macOS VM)");
 
 async function devicesSet(repo: string, device: string, enabled: boolean): Promise<void> {
   const kind = parseDeviceKind(device);
@@ -425,10 +425,11 @@ async function devicesSet(repo: string, device: string, enabled: boolean): Promi
   if (enabled) {
     console.log(`${kind} enabled for ${name}.`);
     if (!r.configured) console.log("  Note: devices.ios is not enabled in config.json; the drone gets devices.sock once it is (docs/devices.mdx).");
-    else if (r.socket) console.log("  devices.sock is up; in the drone: hatchery-sim status");
+    else if (r.socket) console.log("  devices.sock is up; in the drone: ssh ios-dev hatchery-sim status");
     else console.log("  The drone is not running; it gets devices.sock when it starts.");
   } else {
-    console.log(`${kind} disabled for ${name}; its devices.sock is gone.`);
+    console.log(`${kind} disabled for ${name}; its devices.sock is gone and its open ssh connections are cut.`);
+    console.log("  Certificates it already has stay valid until they expire (certValidityMin, default 60 min).");
   }
 }
 
@@ -463,6 +464,22 @@ devicesCmd
     const all = listDroneDevices(socketDir);
     if (all.length === 0) console.log("No drone has devices enabled.");
     for (const e of all) console.log(`${e.drone}: ${e.devices.join(", ")}`);
+  });
+
+devicesCmd
+  .command("ca")
+  .argument("[device]", "ios")
+  .description("Print the CA public key the macOS VM must trust (devices/ios/install.sh)")
+  .action((device?: string) => {
+    if (device) parseDeviceKind(device);
+    const cfg = loadConfig();
+    const ios = loadDevicesConfig(cfg.devices, cfg.socketDir).ios;
+    if (!ios) throw new Error("devices.ios is not configured in config.json (docs/devices.mdx)");
+    try {
+      process.stdout.write(readFileSync(`${ios.caKey}.pub`, "utf8"));
+    } catch {
+      throw new Error(`${ios.caKey}.pub does not exist yet: the creds-service creates it at start when devices.ios is enabled`);
+    }
   });
 
 // --- compute: disposable worker machines (docs/compute.mdx) ---

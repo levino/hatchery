@@ -1,15 +1,15 @@
 #!/bin/sh
 # hatchery-sim: iOS simulators for hatchery drones, on the macOS VM.
 #
-# Runs as the VM user `sim`, through hatchery-sim-shell, the forced command of
-# the hatchery host's key; the host sets the drone (HATCHERY_DRONE) from the
-# devices.sock the drone called. In a drone, `hatchery-sim ...` is the client
-# that forwards to that socket. Each drone gets its own
-# device(s), named after the drone; parallel agents of one drone queue on a
-# per-device lock; at most HATCHERY_SIM_MAX_BOOTED devices run at once (the VM
-# has 6 cores / 16 GB), a boot beyond that waits; devices idle for
-# HATCHERY_SIM_IDLE_MIN minutes are shut down (`reap`, run by launchd, by the
-# hatchery host every 10 min and opportunistically by every call).
+# Runs as the VM user `sim`. Drones reach it with `ssh ios-dev hatchery-sim ...`
+# (an SSH certificate from the hatchery host; the drone's ssh sets
+# HATCHERY_DRONE via SetEnv, sshd accepts it with AcceptEnv). That name is a
+# convention, not a security boundary: every drone is a full `sim` user. Each
+# drone gets its own device(s), named after the drone; parallel agents of one
+# drone queue on a per-device lock; at most HATCHERY_SIM_MAX_BOOTED devices run
+# at once (the VM has 6 cores / 16 GB), a boot beyond that waits; devices idle
+# for HATCHERY_SIM_IDLE_MIN minutes are shut down (`reap`, run by launchd every
+# 5 min and opportunistically by every call).
 #
 # POSIX sh on purpose: macOS has no flock(1), and the same script runs in the
 # Linux test container against a fake xcrun. Locks are mkdir directories with
@@ -92,8 +92,27 @@ state_of() { sim_list | awk -F '\t' -v u="$1" '$1 == u { print $2; exit }'; }
 
 # --- naming ------------------------------------------------------------------
 
+# The certificate's key id (= drone, set by the hatchery host) when this session
+# logged in with one (sshd ExposeAuthInfo), else HATCHERY_DRONE (SetEnv).
+cert_drone() {
+  [ -n "${SSH_USER_AUTH:-}" ] && [ -r "$SSH_USER_AUTH" ] || return 0
+  f=$(mktemp "${TMPDIR:-/tmp}/hsim-cert.XXXXXX") || return 0
+  awk '$1 == "publickey" && $2 ~ /-cert-v01@openssh.com$/ { print $2, $3; exit }' "$SSH_USER_AUTH" > "$f"
+  [ -s "$f" ] && ssh-keygen -L -f "$f" 2>/dev/null | sed -n 's/^[[:space:]]*Key ID: "\(.*\)"$/\1/p'
+  rm -f "$f"
+}
+
 drone() {
-  [ -n "${HATCHERY_DRONE:-}" ] || die "HATCHERY_DRONE is not set (drones call me through their devices.sock: hatchery-sim ... in the drone)"
+  id=$(cert_drone)
+  [ -n "$id" ] && HATCHERY_DRONE=$id
+  [ -n "${HATCHERY_DRONE:-}" ] || die "HATCHERY_DRONE is not set (run me from a drone: ssh ios-dev hatchery-sim ..., or set it yourself)"
+  case "$HATCHERY_DRONE" in
+    [a-z0-9]*) ;;
+    *) die "invalid HATCHERY_DRONE '$HATCHERY_DRONE'" ;;
+  esac
+  case "$HATCHERY_DRONE" in
+    *[!a-z0-9._-]*) die "invalid HATCHERY_DRONE '$HATCHERY_DRONE'" ;;
+  esac
   printf '%s' "$HATCHERY_DRONE"
 }
 

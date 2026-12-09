@@ -12,7 +12,7 @@ See [README.md](README.md) for full architecture docs.
 - **Language**: TypeScript (ESM, `"type": "module"`)
 
 ### Two Processes
-1. **`hatchery` CLI** (`src/cli.ts`) — user-facing commands: spawn, list, status, burrow, unburrow, slay, reauth [org/repo] (rebuild Tailscale session — all running drones, or one), repo connect/disconnect/list (multi-repo token access), devices enable/disable/list (iOS simulator VM per drone)
+1. **`hatchery` CLI** (`src/cli.ts`) — user-facing commands: spawn, list, status, burrow, unburrow, slay, reauth [org/repo] (rebuild Tailscale session — all running drones, or one), repo connect/disconnect/list (multi-repo token access), devices enable/disable/list/ca (ssh to the macOS VM per drone)
 2. **`hatchery-creds` service** (`src/creds-service.ts`) — persistent Docker Compose service that watches Docker events and creates per-drone Unix sockets for GitHub token delivery
 
 ### Spawn Flow (what happens when you run `hatchery spawn levino/nordstemmen-ai`)
@@ -50,9 +50,9 @@ See [README.md](README.md) for full architecture docs.
 | `src/env/` | hatchery v2 environments: `env.ts` (CLI, container), `project.ts` (projekt.md, names) |
 | `src/compute/forward.ts` | Machine side of credential forwarding (helper, gh wrapper, sshd config) via cloud-init |
 | `src/compute/tailnet.ts` | Headscale API client, tagged pre-auth keys, join commands, `compute acl` |
-| `src/devices/` | `devices.ios` ([docs/devices.mdx](docs/devices.mdx)): opt-in per drone (`hatchery devices enable <drone> ios`, state `<socketDir>/<drone>.devices.json`), `devices.sock` per enabled drone (`socket.ts`), one ssh call per request with the single host key (`ios.ts`). No VM key in any drone |
-| `devices/ios/` | VM side: `hatchery-sim` (simulator helper), `hatchery-sim-shell` (forced command of the host key, the only line in `~sim/.ssh/authorized_keys`), `install.sh` |
-| `features/hatchery/hatchery-sim.mjs` | Drone side `hatchery-sim`: forwards argv/stdin to `devices.sock`, streams stdout/stderr/exit back |
+| `src/devices/` | `devices.ios` ([docs/devices.mdx](docs/devices.mdx)): opt-in per drone (`hatchery devices enable <drone> ios`, state `<socketDir>/<drone>.devices.json`), `devices.sock` per enabled drone (`socket.ts`: `POST /ios/cert`, `GET /ios/connect` = TCP pipe to the VM), the CA `<socketDir>/_devices/ios_ca` signing short-lived certificates (principal `sim`, key id = drone from the socket; `ios.ts`). No long-lived VM key in any drone |
+| `devices/ios/` | VM side: `install.sh` (sshd trusts the CA for principal `sim`, sudo for `sim`, `~sim/work`, removes old hatchery keys), `hatchery-sim` (simulator helper, drone from the certificate key id) |
+| `features/hatchery/hatchery-ios.mjs`, `hatchery-ios.ssh_config` | Drone side: `ssh ios-dev` (ephemeral key on tmpfs, certificate from `devices.sock`, ProxyCommand through it) |
 | `images/env/` | Uniform environment image (`build.sh`); `tests/env/run-e2e.sh` tests it end to end |
 | `features/hatchery/install.sh` | Devcontainer feature: SSH keys, Tailscale, dev tools (zellij + Claude Code), fallback Claude `CLAUDE.md` |
 | `features/hatchery/install-common.sh` | Shared by the feature and `images/env`: credential helper, gh wrapper, Claude auth (connect-claude), compute MCP + skill |

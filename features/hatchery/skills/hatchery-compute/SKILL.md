@@ -148,13 +148,27 @@ Several independent Claude sessions (orchestrators) can work in this drone at on
 - **Stay in your lane**: your folder, your port range, your compose project and container names.
   Never stop, prune or reconfigure what another session runs (Docker, processes, `/work/*`).
 
-## iOS (Safari) prüfen
+## macOS-/iOS-Maschine (ios-dev)
 
-If the user enabled it for this drone, `hatchery-sim` drives an iOS simulator on a macOS VM
-through the host. `hatchery-sim status` tells you: "not enabled for this drone" (exit 69) means
-there is no VM for this drone — say so and ask the user (`hatchery devices enable <drone> ios`
-on the host); don't hunt for another way, there is no VM key here. The VM has room for **3**
-running simulators for all drones together, so:
+If the user enabled it for this drone, `ssh ios-dev` is a full shell on a macOS VM (user `sim`,
+passwordless `sudo`, Xcode, iOS simulators); `scp`, `rsync` and `ssh -L` work the same way. It is
+for work that **only** runs on macOS: Xcode builds, real iOS Safari, simulators, macOS binaries.
+
+- **It is the user's Mac, not cheap compute:** 6 cores / 16 GB, shared by all drones. Builds,
+  installs and tests that run on Linux go to the Hetzner work machine, never here.
+- **Work only in `/Users/sim/work/<drone>`** (`mkdir -p` it; `<drone>` = this drone's name,
+  `$HATCHERY_DRONE` on the VM). Don't touch other drones' folders or simulators.
+- **Clean up after yourself:** delete build products and simulators you created when done; no
+  background processes left running.
+- `sudo` only for what the task needs; don't change system settings, users, ssh or launchd config.
+- "not enabled for this drone" (exit 255 from ssh, the message comes from `hatchery-ios`) means
+  this drone has no access: say so and ask the user (`hatchery devices enable <drone> ios` on the
+  host). Don't look for another way; there is no VM key here — access is a short-lived certificate
+  the host issues per use.
+
+### iOS Safari checks with `hatchery-sim`
+
+The VM has room for **3** running simulators for all drones together, so:
 
 - **Routine checks** (layout, a quick look at mobile width): Playwright with WebKit and an iPhone
   profile (`devices['iPhone 15']`) on the work machine. No VM needed.
@@ -165,24 +179,21 @@ running simulators for all drones together, so:
 # 1. make the dev server reachable from the tailnet (it runs on the work machine):
 #    forward {action:"start", port:<your port>}  → url http://<drone>:<port>
 # 2. open it in Safari on this drone's own simulator and take a screenshot in one go:
-hatchery-sim open http://<drone>.levinkeller.local:<port>/ --shot - > shot.png
-hatchery-sim shot - > again.png          # another screenshot of the current state
-hatchery-sim record start                 # ... interact ... then:
-hatchery-sim record stop - > flow.mov
-hatchery-sim status                       # your device(s), how many run on the VM
+ssh ios-dev hatchery-sim open http://<drone>.levinkeller.local:<port>/ --shot - > shot.png
+ssh ios-dev hatchery-sim shot - > again.png          # another screenshot of the current state
+ssh ios-dev hatchery-sim record start                # ... interact ... then:
+ssh ios-dev hatchery-sim record stop - > flow.mov
+ssh ios-dev hatchery-sim status                      # your device(s), how many run on the VM
 ```
 
 - Use the tailnet name with the domain (`<drone>.levinkeller.local`), not `localhost`: Safari
   runs on the VM. `<drone>` is the host part of the `url` that `forward` returns.
-- Always `-` for screenshots and videos: a file path is on the VM, you cannot fetch it.
+- `-` writes screenshots and videos to stdout, i.e. straight into a file in the drone.
 - Every drone has its own device (named after the drone); `--model "iPhone 17 Pro"` gives another
   one. Parallel agents of this drone queue on it — use `open … --shot -` (atomic) rather than
   separate `open` and `shot` calls, or another agent's page may end up in your screenshot.
 - A boot may wait (up to 15 min) when 3 simulators run; devices idle for 30 min shut down by
   themselves, so you don't need `shutdown`. Look at the PNG (Read tool) before you report.
-- Only `hatchery-sim` subcommands (`device boot open shot record shutdown status help`); no
-  shell, no `xcrun`, no scp on the VM. Exit 75 = this drone already has 4 calls running (wait);
-  124 = the call took longer than 30 min; 255 = the VM is not reachable (tell the user).
 
 ## Limits
 

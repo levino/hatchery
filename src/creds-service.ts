@@ -17,7 +17,7 @@ import { reap, type ReapReport } from "./compute/reaper.ts";
 import { computeAdmin, handleComputeManagement } from "./compute/management.ts";
 import { RequestError } from "./compute/types.ts";
 import { JsonLineDecoder } from "./json-lines.ts";
-import { IosSim, isDeviceEnabled, loadDevicesConfig, removeLegacyDeviceDirs } from "./devices/ios.ts";
+import { IosCa, isDeviceEnabled, loadDevicesConfig, removeLegacyDeviceDirs } from "./devices/ios.ts";
 import { DevicesSocketManager } from "./devices/socket.ts";
 import { handleDevicesManagement, type DevicesAdmin } from "./devices/management.ts";
 
@@ -49,11 +49,14 @@ if (compute) {
 // The per-drone VM keys of 1.16 are gone: delete what is left of them.
 for (const d of removeLegacyDeviceDirs(config.socketDir)) console.log(`[devices.ios] removed the old per-drone key dir [${d}]`);
 const iosCfg = loadDevicesConfig(config.devices, config.socketDir).ios;
-const ios = iosCfg?.enabled ? new IosSim({ cfg: iosCfg, socketDir: config.socketDir }) : null;
-const dm = ios ? new DevicesSocketManager({ socketDir: config.socketDir, ios }) : null;
-if (ios) {
-  console.log(`devices.ios enabled: ${iosCfg!.user}@${iosCfg!.host}, ${iosCfg!.maxConcurrent} calls per drone, timeout ${iosCfg!.callTimeoutSec} s`);
-  const problem = ios.unavailable();
+const iosCa = iosCfg?.enabled ? new IosCa({ cfg: iosCfg, socketDir: config.socketDir }) : null;
+const dm = iosCa ? new DevicesSocketManager({ socketDir: config.socketDir, ca: iosCa }) : null;
+if (iosCa) {
+  console.log(
+    `devices.ios enabled: ssh certificates for ${iosCfg!.user}@${iosCfg!.host}:${iosCfg!.port}, ` +
+      `valid ${iosCfg!.certValidityMin} min, ${iosCfg!.maxConnections} connections per drone`,
+  );
+  const problem = await iosCa.ensure();
   if (problem) console.error(`[devices.ios] ${problem}`);
 }
 /** devices.sock only for drones that opted in (hatchery devices enable <drone> ios). */
@@ -339,7 +342,6 @@ process.on("SIGINT", () => {
   pm.shutdown();
   cm?.shutdown();
   dm?.shutdown();
-  ios?.stop();
   mgmtServer?.close();
   process.exit(0);
 });
@@ -348,7 +350,6 @@ process.on("SIGTERM", () => {
   pm.shutdown();
   cm?.shutdown();
   dm?.shutdown();
-  ios?.stop();
   mgmtServer?.close();
   process.exit(0);
 });
@@ -360,7 +361,6 @@ mgmtServer = startManagementSocket();
 await watchEvents();
 scheduleReaper(30_000);
 compute?.resumeBooting();
-ios?.startTimer();
 
 // From here on, one failing handler (an event, a request, a timer) must not
 // take every drone's credentials down with it: log and keep serving.

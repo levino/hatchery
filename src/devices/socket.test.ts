@@ -1,57 +1,38 @@
 /**
- * devices.sock end to end, without a VM: the drone's client
- * (features/hatchery/hatchery-sim.mjs) → devices.sock → IosSim → fake ssh
- * (tests/devices/fake-ssh) → the real forced command hatchery-sim-shell → the
- * real hatchery-sim → fake xcrun. Real ssh: tests/devices/run-ios-live.sh.
+ * devices.sock end to end, without a VM: the drone's helper
+ * (features/hatchery/hatchery-ios.mjs: cert + proxy) → devices.sock → the CA
+ * (real ssh-keygen) and a TCP pipe to a local echo server standing in for the
+ * VM's sshd. Real ssh/sshd: tests/devices/run-ios-live.sh.
  */
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { IosSim, loadDevicesConfig, setDroneDevice, type IosDeviceConfig } from "./ios.ts";
-import { DevicesSocketManager, FrameDecoder, frame, T_ARGS, T_STDIN } from "./socket.ts";
+import { IosCa, loadDevicesConfig, setDroneDevice } from "./ios.ts";
+import { DevicesSocketManager } from "./socket.ts";
 
 const ROOT = resolve(import.meta.dirname, "../..");
-const CLIENT = join(ROOT, "features/hatchery/hatchery-sim.mjs");
-const SHELL = join(ROOT, "devices/ios/hatchery-sim-shell");
-const SIM = join(ROOT, "devices/ios/hatchery-sim");
-const FAKE_SSH = join(ROOT, "tests/devices/fake-ssh");
-const FAKE_XCRUN = join(ROOT, "tests/devices/fake-xcrun");
+const HELPER = join(ROOT, "features/hatchery/hatchery-ios.mjs");
 const DRONE = "hatchery-org-app";
 
 let dir: string;
 let sockets: string;
 let logs: string[];
-let env: NodeJS.ProcessEnv;
 let dm: DevicesSocketManager;
-let cfg: IosDeviceConfig;
+let ca: IosCa;
+let vm: Server;
+let vmPort: number;
+let vmConns: Socket[];
 
-function start(over: Record<string, unknown> = {}, forced = SHELL) {
-  cfg = { ...loadDevicesConfig({ ios: { enabled: true, host: "vm.test", ...over } }, sockets).ios! };
-  env = {
-    PATH: `${join(dir, "bin")}:${process.env.PATH}`,
-    HOME: join(dir, "vmhome"),
-    FAKE_SIM_DIR: join(dir, "fake"),
-    HATCHERY_SIM_STATE: join(dir, "state"),
-    HATCHERY_SIM_CONF: join(dir, "none.conf"),
-    HATCHERY_SIM_SHOT_WAIT_SEC: "0",
-    HATCHERY_SIM_POLL_SEC: "1",
-    HATCHERY_SIM_BIN: SIM,
-    HATCHERY_SIM_PATH: `${join(dir, "bin")}:${process.env.PATH}`,
-    FAKE_SSH_FORCED: forced,
-    FAKE_SSH_LOG: join(dir, "ssh.log"),
-  };
-  const ios = new IosSim({
-    cfg,
-    socketDir: sockets,
-    sshBin: FAKE_SSH,
-    runner: (cmd, args) => spawn(cmd, args, { env, stdio: ["pipe", "pipe", "pipe"] }),
-    log: (m) => logs.push(m),
-  });
-  dm = new DevicesSocketManager({ socketDir: sockets, ios });
+async function start(over: Record<string, unknown> = {}, o: { noCa?: boolean; vmPort?: number } = {}) {
+  const cfg = loadDevicesConfig({ ios: { enabled: true, host: "127.0.0.1", port: o.vmPort ?? vmPort, ...over } }, sockets).ios!;
+  ca = new IosCa({ cfg, socketDir: sockets, log: (m) => logs.push(m) });
+  if (!o.noCa) assert.equal(await ca.ensure(), null);
+  dm = new DevicesSocketManager({ socketDir: sockets, ca });
 }
 
 async function enable(drone = DRONE) {
@@ -60,224 +41,232 @@ async function enable(drone = DRONE) {
   for (let i = 0; i < 100 && !existsSync(dm.socketPath(drone)); i++) await new Promise((r) => setTimeout(r, 10));
 }
 
-/** The drone's client, as an agent runs it. */
-function client(args: string[], o: { drone?: string; input?: Buffer | string; env?: Record<string, string> } = {}) {
-  return new Promise<{ code: number | null; out: Buffer; err: string }>((res) => {
-    const c = spawn(process.execPath, [CLIENT, ...args], {
-      env: { PATH: process.env.PATH, HATCHERY_DEVICES_SOCK: dm.socketPath(o.drone ?? DRONE), ...o.env },
-    });
+const keyDir = (drone = DRONE) => join(dir, `keys-${drone}`);
+
+/** The helper, as ssh runs it. */
+function helper(args: string[], o: { drone?: string; input?: Buffer | string; keepOpen?: boolean; env?: Record<string, string> } = {}) {
+  const drone = o.drone ?? DRONE;
+  const c = spawn(process.execPath, [HELPER, ...args], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: join(dir, `home-${drone}`),
+      HATCHERY_DEVICES_SOCK: dm.socketPath(drone),
+      HATCHERY_IOS_DIR: keyDir(drone),
+      ...o.env,
+    },
+  });
+  const done = new Promise<{ code: number | null; out: Buffer; err: string }>((res) => {
     const out: Buffer[] = [];
     let err = "";
     c.stdout.on("data", (d) => out.push(d));
     c.stderr.on("data", (d) => (err += d));
     c.on("close", (code) => res({ code, out: Buffer.concat(out), err }));
-    c.stdin.end(o.input ?? "");
+  });
+  if (!o.keepOpen) c.stdin.end(o.input ?? "");
+  else if (o.input) c.stdin.write(o.input);
+  return Object.assign(done, { child: c });
+}
+
+function raw(drone: string, method: string, path: string, body?: string, headers: Record<string, string> = {}): Promise<{ status: number; body: any }> {
+  return new Promise((res, rej) => {
+    const r = request({ socketPath: dm.socketPath(drone), method, path, headers }, (resp) => {
+      let t = "";
+      resp.on("data", (c) => (t += c));
+      resp.on("end", () => res({ status: resp.statusCode!, body: t ? JSON.parse(t) : null }));
+    });
+    r.on("error", rej);
+    r.end(body);
   });
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "hdev-"));
   sockets = join(dir, "sockets");
-  mkdirSync(join(sockets, "_devices"), { recursive: true });
-  writeFileSync(join(sockets, "_devices/ios_manage_ed25519"), "fake key\n", { mode: 0o600 });
-  mkdirSync(join(dir, "bin"));
-  symlinkSync(FAKE_XCRUN, join(dir, "bin/xcrun"));
+  mkdirSync(sockets, { recursive: true });
   logs = [];
+  vmConns = [];
+  vm = createServer((s) => {
+    vmConns.push(s);
+    s.on("error", () => {});
+    s.write("SSH-2.0-fake\r\n");
+    s.pipe(s);
+  });
+  await new Promise<void>((r) => vm.listen(0, "127.0.0.1", r));
+  vmPort = (vm.address() as { port: number }).port;
 });
-afterEach(() => {
+afterEach(async () => {
   dm?.shutdown();
+  for (const s of vmConns) s.destroy();
+  await new Promise((r) => vm.close(r));
   rmSync(dir, { recursive: true, force: true });
 });
 
 describe("devices.sock", () => {
-  test("the drone's calls run hatchery-sim on the VM as that drone; output, exit code, log", async () => {
-    start();
+  test("cert: ephemeral key in the drone's dir, certificate for principal sim with key id = drone, SetEnv include", async () => {
+    await start();
     await enable();
-    const d = await client(["device"]);
-    assert.equal(d.code, 0, d.err);
-    const udid = d.out.toString().trim();
-    assert.match(udid, /^[0-9A-F-]{36}$/);
-    const o = await client(["open", "http://hatchery-org-app.levinkeller.local:3000/", "--shot", "-"]);
-    assert.equal(o.code, 0, o.err);
-    assert.equal(o.out.toString(), `PNG ${udid} http://hatchery-org-app.levinkeller.local:3000/\n`);
-    const st = await client(["status"]);
-    assert.match(st.out.toString(), /^VM: 1\/3 simulators running/);
-    assert.match(st.out.toString(), /\norg-app [0-9A-F-]+ Booted/);
-    // exit code and stderr of hatchery-sim pass through
-    const bad = await client(["record", "frobnicate"]);
-    assert.equal(bad.code, 1);
-    assert.match(bad.err, /usage: hatchery-sim record start/);
-    // the ssh call: only "run <drone> <base64 words>"
-    const ssh = readFileSync(join(dir, "ssh.log"), "utf8").trim().split("\n");
-    assert.equal(ssh[0], `run ${DRONE} xZGV2aWNl`);
-    for (const l of ssh) assert.match(l, /^run hatchery-org-app( x[A-Za-z0-9+/=]*)+$/);
-    // host log: drone, subcommand, exit, duration
-    assert.ok(logs.some((l) => /^hatchery-org-app device exit 0 \d+\.\ds out 37B$/.test(l)), logs.join("\n"));
-    assert.ok(logs.some((l) => /^hatchery-org-app record exit 1 /.test(l)));
-    // VM side log
-    assert.match(readFileSync(join(dir, "state/access.log"), "utf8"), /hatchery-org-app hatchery-sim open http/);
-  });
-
-  test("the drone name comes from the socket: each drone gets its own device", async () => {
-    start();
-    await enable();
-    await enable("hatchery-env-contro");
-    const a = await client(["device"]);
-    const b = await client(["device"], { drone: "hatchery-env-contro" });
-    assert.notEqual(a.out.toString(), b.out.toString());
-    const names = readFileSync(join(dir, "ssh.log"), "utf8");
-    assert.match(names, /^run hatchery-env-contro /m);
-    // A drone cannot name another one: extra words are just arguments to hatchery-sim.
-    const c = await client(["status", "hatchery-env-contro"]);
-    assert.match(c.out.toString(), /^VM: /);
-    assert.doesNotMatch(c.out.toString(), /env-contro/);
-  });
-
-  test("binary stdout (shot -) arrives byte for byte; large output is streamed", async () => {
-    start();
-    await enable();
-    const s = await client(["open", "http://x/", "--shot", "-"], { env: {} });
-    assert.equal(s.code, 0, s.err);
-    env.FAKE_SHOT_BINARY = "1";
-    const b = await client(["shot", "-"]);
-    assert.equal(b.code, 0, b.err);
-    assert.deepEqual([...b.out.subarray(0, 9)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
-    // 5 MB of random bytes through a stand-in for the VM side
-    const big = join(dir, "big.sh");
-    writeFileSync(big, "head -c 5242880 /dev/urandom | tee \"$BIG_COPY\"\n");
-    env.FAKE_SSH_FORCED = big;
-    env.BIG_COPY = join(dir, "big.bin");
-    const r = await client(["status"]);
+    const r = await helper(["cert"]);
     assert.equal(r.code, 0, r.err);
-    assert.equal(r.out.length, 5242880);
-    assert.ok(r.out.equals(readFileSync(join(dir, "big.bin"))));
+    assert.match(r.out.toString(), /^certificate for hatchery-org-app \(serial \d+\) valid until .*; work in \/Users\/sim\/work\/hatchery-org-app\n$/);
+    assert.equal(statSync(keyDir()).mode & 0o777, 0o700);
+    assert.equal(statSync(join(keyDir(), "id_ed25519")).mode & 0o777, 0o600);
+    const info = spawnSync("ssh-keygen", ["-L", "-f", join(keyDir(), "id_ed25519-cert.pub")]).stdout.toString();
+    assert.match(info, /Key ID: "hatchery-org-app"/);
+    assert.match(info, /Principals: \n\s+sim\n/);
+    const ssh = join(dir, "home-hatchery-org-app/.ssh");
+    assert.equal(
+      readFileSync(join(ssh, "hatchery-ios.conf"), "utf8"),
+      "# Written by hatchery-ios (docs/devices.mdx); included from ~/.ssh/config.\nMatch host ios-dev\n  SetEnv HATCHERY_DRONE=hatchery-org-app\n",
+    );
+    // the include goes on top of an existing ~/.ssh/config, once
+    writeFileSync(join(ssh, "config"), "Host other\n  User x\n");
+    await helper(["cert", "--force"]);
+    await helper(["cert", "--force"]);
+    assert.equal(readFileSync(join(ssh, "config"), "utf8"), `Include ${join(ssh, "hatchery-ios.conf")}\nHost other\n  User x\n`);
+    // one issued certificate per request, each logged (the first plus two forced)
+    assert.equal(logs.filter((l) => l.startsWith("certificate for hatchery-org-app: serial")).length, 3);
   });
 
-  test("stdin is forwarded (EOF included)", async () => {
-    const echo = join(dir, "echo.sh");
-    writeFileSync(echo, "cat; echo \"<$SSH_ORIGINAL_COMMAND>\" >&2; exit 7\n");
-    start({}, echo);
+  test("cert is renewed only when needed: still valid → no request; near expiry, --force or a new key → new one", async () => {
+    await start();
     await enable();
-    const input = Buffer.concat([Buffer.from([0, 1, 2, 255]), Buffer.alloc(200_000, 0x61)]);
-    const r = await client(["status"], { input });
-    assert.equal(r.code, 7);
-    assert.ok(r.out.equals(input));
-    assert.match(r.err, /^<run hatchery-org-app xc3RhdHVz>$/m);
+    const issued = () => logs.filter((l) => l.startsWith("certificate for")).length;
+    assert.equal((await helper(["cert", "--quiet"])).code, 0);
+    assert.equal(issued(), 1);
+    const q = await helper(["cert", "--quiet"]);
+    assert.equal(q.code, 0);
+    assert.equal(q.out.length + q.err.length, 0, "quiet");
+    assert.equal(issued(), 1, "valid for ~60 min: no new certificate");
+    assert.equal((await helper(["cert"], { env: { HATCHERY_IOS_RENEW_MIN: "61" } })).code, 0);
+    assert.equal(issued(), 2, "less than the margin left: renewed");
+    assert.equal((await helper(["cert", "--force"])).code, 0);
+    assert.equal(issued(), 3);
+    rmSync(join(keyDir(), "id_ed25519"));
+    assert.equal((await helper(["cert"])).code, 0);
+    assert.equal(issued(), 4, "new key → new certificate");
+    const st = await helper(["status"]);
+    assert.match(st.out.toString(), /certificate for hatchery-org-app \(serial \d+\) valid for (59|60) more min/);
   });
 
-  test("refusals: unknown subcommand (400), not enabled (403), host key missing (503), no socket at all", async () => {
-    start();
+  test("the drone name comes from the socket, never from the request", async () => {
+    await start();
     await enable();
-    const u = await client(["reap"]);
-    assert.equal(u.code, 2);
-    assert.match(u.err, /unknown subcommand "reap"/);
-    const none = await client([]);
-    assert.equal(none.code, 2);
-    assert.equal(existsSync(join(dir, "ssh.log")), false, "nothing reached the VM");
-    setDroneDevice(sockets, DRONE, "ios", false);
-    const off = await client(["status"]);
-    assert.equal(off.code, 2);
-    assert.match(off.err, /not enabled for this drone/);
-    setDroneDevice(sockets, DRONE, "ios", true);
-    rmSync(join(sockets, "_devices/ios_manage_ed25519"));
-    const nokey = await client(["status"]);
-    assert.equal(nokey.code, 69);
-    assert.match(nokey.err, /host key .* is missing/);
+    await enable("hatchery-org-other");
+    assert.equal((await helper(["cert"], { drone: "hatchery-org-other" })).code, 0);
+    const info = spawnSync("ssh-keygen", ["-L", "-f", join(keyDir("hatchery-org-other"), "id_ed25519-cert.pub")]).stdout.toString();
+    assert.match(info, /Key ID: "hatchery-org-other"/);
+    const pub = readFileSync(join(keyDir("hatchery-org-other"), "id_ed25519.pub"), "utf8");
+    const r = await raw(DRONE, "POST", "/ios/cert", JSON.stringify({ publicKey: pub, drone: "hatchery-org-other", keyId: "x", principal: "root" }));
+    assert.equal(r.status, 200);
+    assert.equal(r.body.keyId, DRONE);
+    assert.equal(r.body.user, "sim");
+  });
+
+  test("proxy: a pipe to the VM's sshd, both ways; opening and closing logged with bytes", async () => {
+    await start();
+    await enable();
+    const p = helper(["proxy"], { input: "hello vm\n" });
+    const r = await p;
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out.toString(), "SSH-2.0-fake\r\nhello vm\n");
+    for (let i = 0; i < 50 && !logs.some((l) => / closed after/.test(l)); i++) await new Promise((res) => setTimeout(res, 20));
+    assert.ok(logs.some((l) => /^ssh #\d+ for hatchery-org-app open \(1\/8\)$/.test(l)), logs.join("\n"));
+    assert.ok(logs.some((l) => /^ssh #\d+ for hatchery-org-app closed after \d+s \(to VM 9B, from VM 23B\)/.test(l)), logs.join("\n"));
+    assert.equal(dm.open(DRONE), 0);
+  });
+
+  test("binary data passes the pipe unchanged", async () => {
+    await start();
+    await enable();
+    const data = Buffer.alloc(300_000);
+    for (let i = 0; i < data.length; i++) data[i] = (i * 31) & 0xff;
+    const r = await helper(["proxy"], { input: data });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(r.out.subarray("SSH-2.0-fake\r\n".length).equals(data));
+  });
+
+  test("refusals: no socket, not enabled (403), CA missing (503), VM down (502) → exit 69 with a message", async () => {
+    await start();
+    const none = await helper(["proxy"]);
+    assert.equal(none.code, 69);
+    assert.match(none.err, /not enabled for this drone \(no devices.sock\).*hatchery devices enable <drone> ios/);
+    assert.equal((await helper(["status"])).code, 69);
+
+    await enable();
+    setDroneDevice(sockets, DRONE, "ios", false); // state says off, socket still there (race)
+    const off = await helper(["cert"]);
+    assert.equal(off.code, 69);
+    assert.match(off.err, /iOS is not enabled for this drone \(on the host: hatchery devices enable hatchery-org-app ios\)/);
+    dm.shutdown();
+
+    rmSync(join(sockets, "_devices"), { recursive: true, force: true });
+    await start({}, { noCa: true });
+    await enable();
+    const noCa = await helper(["cert"]);
+    assert.equal(noCa.code, 69);
+    assert.match(noCa.err, /cannot issue certificates: the CA .*ios_ca is missing/);
+    dm.shutdown();
+
+    await start({}, { vmPort: 1 });
+    await enable();
+    const down = await helper(["proxy"]);
+    assert.equal(down.code, 69);
+    assert.match(down.err, /the macOS VM \(127\.0\.0\.1:1\) is not reachable/);
+    assert.ok(logs.some((l) => l.startsWith("ssh to the VM for hatchery-org-app failed:")));
+    assert.equal(dm.open(DRONE), 0);
+  });
+
+  test("per-drone connection limit (429 → exit 75); other drones unaffected", async () => {
+    await start({ maxConnections: 2 });
+    await enable();
+    await enable("hatchery-org-other");
+    const a = helper(["proxy"], { keepOpen: true });
+    const b = helper(["proxy"], { keepOpen: true });
+    for (let i = 0; i < 100 && dm.open(DRONE) < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(dm.open(DRONE), 2);
+    const c = await helper(["proxy"]);
+    assert.equal(c.code, 75);
+    assert.match(c.err, /already has 2 ssh connections to the VM open/);
+    const other = await helper(["proxy"], { drone: "hatchery-org-other", input: "x" });
+    assert.equal(other.code, 0, other.err);
+    a.child.stdin.end();
+    b.child.stdin.end();
+    await a;
+    await b;
+    for (let i = 0; i < 50 && dm.open(DRONE) > 0; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(dm.open(DRONE), 0, "slots come back");
+  });
+
+  test("disable cuts open connections; the socket is gone", async () => {
+    await start();
+    await enable();
+    const p = helper(["proxy"], { keepOpen: true });
+    for (let i = 0; i < 100 && dm.open(DRONE) < 1; i++) await new Promise((r) => setTimeout(r, 20));
     dm.removeSocket(DRONE);
+    const r = await p;
+    assert.ok(r.code === 0 || r.code === 255, String(r.code));
     assert.equal(existsSync(dm.socketPath(DRONE)), false);
-    const gone = await client(["status"]);
-    assert.equal(gone.code, 69);
-    assert.match(gone.err, /not enabled for this drone \(no devices\.sock\)/);
+    assert.ok(logs.some((l) => l === "devices.sock removed [hatchery-org-app], 1 open ssh connection(s) cut"), logs.join("\n"));
   });
 
-  test("VM unreachable: ssh's 255 with a hint", async () => {
-    start();
+  test("protocol: bad keys 400, wrong path 404, GET /ios/cert 405, /ios/connect without upgrade 400, big body 413", async () => {
+    await start();
     await enable();
-    env.FAKE_SSH_EXIT = "255";
-    const r = await client(["status"]);
-    assert.equal(r.code, 255);
-    assert.match(r.err, /Connection refused/);
-    assert.match(r.err, /the iOS VM \(vm\.test\) was not reached/);
-    assert.ok(logs.some((l) => /status exit 255/.test(l)));
-  });
-
-  test("per-drone concurrency limit (429 → exit 75); other drones unaffected; slots come back", async () => {
-    const slow = join(dir, "slow.sh");
-    writeFileSync(slow, "sleep 1.5; echo done\n");
-    start({ maxConcurrent: 2 }, slow);
-    await enable();
-    await enable("hatchery-other");
-    const running = [client(["status"]), client(["status"])];
-    await new Promise((r) => setTimeout(r, 400));
-    const third = await client(["status"]);
-    assert.equal(third.code, 75);
-    assert.match(third.err, /already has 2 simulator calls running/);
-    const other = client(["status"], { drone: "hatchery-other" });
-    const results = await Promise.all([...running, other]);
-    for (const r of results) assert.equal(r.out.toString(), "done\n");
-    assert.equal(dm.running(DRONE), 0);
-    assert.equal((await client(["status"])).code, 0);
-  });
-
-  test("timeout: the call is stopped, exit 124", async () => {
-    const hang = join(dir, "hang.sh");
-    writeFileSync(hang, "echo started; exec sleep 30\n");
-    start({ callTimeoutSec: 10 }, hang);
-    cfg.callTimeoutSec = 1; // below the config minimum, for the test
-    await enable();
-    const t0 = Date.now();
-    const r = await client(["boot"]);
-    assert.equal(r.code, 124);
-    assert.equal(r.out.toString(), "started\n");
-    assert.match(r.err, /ran longer than 1 s/);
-    assert.ok(Date.now() - t0 < 8000);
-    assert.ok(logs.some((l) => /boot exit 124 .*\(timeout\)/.test(l)));
-  });
-
-  test("the client going away stops the call", async () => {
-    const hang = join(dir, "hang.sh");
-    writeFileSync(hang, `echo $$ > ${join(dir, "pid")}; exec sleep 30\n`);
-    start({}, hang);
-    await enable();
-    await new Promise<void>((res) => {
-      const req = request({ socketPath: dm.socketPath(DRONE), method: "POST", path: "/ios/run" });
-      req.write(frame(T_ARGS, JSON.stringify(["boot"])));
-      req.on("response", () => setTimeout(() => (req.destroy(), res()), 300));
-      req.on("error", () => {});
+    const bad = await raw(DRONE, "POST", "/ios/cert", JSON.stringify({ publicKey: "ssh-rsa AAAAB3" }));
+    assert.equal(bad.status, 400);
+    assert.match(bad.body.error, /ssh-ed25519/);
+    assert.equal((await raw(DRONE, "POST", "/ios/cert", "nope")).status, 400);
+    assert.equal((await raw(DRONE, "POST", "/ios/run", "{}")).status, 404);
+    assert.equal((await raw(DRONE, "GET", "/ios/cert")).status, 405);
+    assert.equal((await raw(DRONE, "GET", "/ios/connect")).status, 400);
+    assert.equal((await raw(DRONE, "POST", "/ios/cert", "x".repeat(10_000))).status, 413);
+    const sock = connect(dm.socketPath(DRONE));
+    const answer = await new Promise<string>((res) => {
+      let t = "";
+      sock.on("data", (d) => (t += d));
+      sock.on("close", () => res(t));
+      sock.write("GET /ios/connect HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
     });
-    for (let i = 0; i < 50 && dm.running(DRONE) > 0; i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal(dm.running(DRONE), 0);
-    assert.ok(logs.some((l) => /boot exit .*client went away/.test(l)), logs.join("\n"));
-  });
-
-  test("protocol: wrong path 404, GET 405, first frame must be the arguments", async () => {
-    start();
-    await enable();
-    const raw = (method: string, path: string, body?: Buffer) =>
-      new Promise<{ status: number; text: string }>((res) => {
-        const req = request({ socketPath: dm.socketPath(DRONE), method, path }, (r) => {
-          let t = "";
-          r.on("data", (c) => (t += c));
-          r.on("end", () => res({ status: r.statusCode!, text: t }));
-        });
-        req.end(body);
-      });
-    assert.equal((await raw("POST", "/ios/other")).status, 404);
-    assert.equal((await raw("GET", "/ios/run")).status, 405);
-    const s = await raw("POST", "/ios/run", frame(T_STDIN, "x"));
-    assert.equal(s.status, 400);
-    assert.match(s.text, /first frame must carry the arguments/);
-    assert.match((await raw("POST", "/ios/run", frame(T_ARGS, "{"))).text, /not valid JSON/);
-    assert.match((await raw("POST", "/ios/run", Buffer.from([T_ARGS, 0xff, 0, 0, 0]))).text, /too large/);
-    assert.match((await raw("POST", "/ios/run")).text, /ended before the arguments/);
-  });
-
-  test("FrameDecoder handles frames split across chunks", () => {
-    const all = Buffer.concat([frame(1, "abc"), frame(2, ""), frame(3, Buffer.alloc(70_000, 7))]);
-    const d = new FrameDecoder();
-    const got = [];
-    for (let i = 0; i < all.length; i += 1000) got.push(...d.push(all.subarray(i, i + 1000)));
-    assert.deepEqual(got.map((f) => [f.type, f.payload.length]), [[1, 3], [2, 0], [3, 70_000]]);
-    assert.equal(d.pending, 0);
+    assert.match(answer, /^HTTP\/1.1 400 Bad Request/);
   });
 });

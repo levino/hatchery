@@ -1,47 +1,43 @@
 /**
- * devices.ios: drones drive the iOS simulator VM (docs/devices.mdx).
+ * devices.ios: drones and envs get ssh to the macOS VM (docs/devices.mdx).
  *
- * No VM key ever enters a drone. A drone with iOS enabled
+ * No long-lived VM key ever enters a drone. A drone with iOS enabled
  * (`hatchery devices enable <drone> ios`, stored in <socketDir>/<drone>.devices.json,
  * outside the drone's mount) gets <socketDir>/<drone>/devices.sock
- * (src/devices/socket.ts). Each call on it becomes ONE ssh call from this host
- * with the single host key:
+ * (src/devices/socket.ts) with two things on it:
  *
- *   ssh -i <manageKey> sim@<vm> run <drone> x<base64 arg>...
+ *   - a short-lived SSH user certificate for an ephemeral key the drone made
+ *     itself (principal `sim`, key id = the drone name taken from the socket,
+ *     never from the request), signed by the host's CA <socketDir>/_devices/ios_ca;
+ *   - a TCP pipe to the VM's sshd (the drone's ProxyCommand).
  *
- * The drone name comes from which socket was used, never from the request. On
- * the VM that key's forced command (devices/ios/hatchery-sim-shell) checks the
- * drone name and the subcommand, decodes the arguments and runs only
- * `hatchery-sim`. Arguments travel base64-encoded, so nothing the drone sends
- * is ever parsed by a shell on the VM.
+ * The VM's sshd trusts the CA for principal `sim` only (devices/ios/install.sh).
+ * Disabling a drone removes its socket (open pipes are cut) and stops
+ * issuance; certificates already issued expire within certValidityMin.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
-/** Drone/env names the VM accepts (same check in devices/ios/hatchery-sim-shell). */
+/** Drone/env names (also the certificate key id). */
 export const DRONE_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$/;
 const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 
-/** hatchery-sim subcommands a drone may run (same list in hatchery-sim-shell). */
-export const SUBCOMMANDS = ["device", "boot", "open", "shot", "record", "shutdown", "status", "help"] as const;
-export const MAX_ARGS = 32;
-export const MAX_ARG_BYTES = 4096;
-
 export interface IosDeviceConfig {
   enabled: boolean;
+  /** The VM's sshd, reached from this host (the drone only gets a pipe to it). */
   host: string;
   port: number;
+  /** VM user = the only principal in the certificates. */
   user: string;
-  /** Private host key for the VM (host side, never in a drone). */
-  manageKey: string;
-  /** Calls one drone may have running at once; more get HTTP 429. */
-  maxConcurrent: number;
-  /** A call running longer is killed (boot may wait 15 min for a free slot). */
-  callTimeoutSec: number;
-  /** How often the host asks the VM to shut down idle simulators. */
-  reapIntervalSec: number;
+  /** CA private key (host side, never in a drone); created at service start if missing. */
+  caKey: string;
+  /** Lifetime of a certificate; the drone's helper renews it on use. */
+  certValidityMin: number;
+  /** Open ssh connections (pipes) one drone may have at once; more get HTTP 429. */
+  maxConnections: number;
 }
 
 export interface DevicesConfig {
@@ -63,8 +59,9 @@ export function devicesDir(socketDir: string): string {
 
 /**
  * The "devices" block of config.json. `ios` is null when absent; a present
- * block without `"enabled": true` is off. Keys of the old per-drone-key design
- * (`hostAlias`, `syncIntervalSec`) are ignored.
+ * block without `"enabled": true` is off. Keys of earlier designs (`hostAlias`,
+ * `syncIntervalSec`, `manageKey`, `maxConcurrent`, `callTimeoutSec`,
+ * `reapIntervalSec`) are ignored.
  */
 export function loadDevicesConfig(raw: unknown, socketDir: string): DevicesConfig {
   if (raw === undefined || raw === null) return { ios: null };
@@ -84,18 +81,17 @@ export function loadDevicesConfig(raw: unknown, socketDir: string): DevicesConfi
   };
   const enabled = r.enabled === true;
   if (enabled && typeof r.host !== "string") fail("ios.host is required");
-  const mk = r.manageKey ?? join(devicesDir(socketDir), "ios_manage_ed25519");
-  if (typeof mk !== "string" || !mk) fail("ios.manageKey must be a path");
+  const ca = r.caKey ?? join(devicesDir(socketDir), "ios_ca");
+  if (typeof ca !== "string" || !ca) fail("ios.caKey must be a path");
   return {
     ios: {
       enabled,
       host: s("host", "", enabled ? HOST_RE : /^.*$/),
       port: n("port", 22, 1, 65535),
       user: s("user", "sim", USER_RE),
-      manageKey: isAbsolute(mk) ? mk : resolve(socketDir, mk),
-      maxConcurrent: n("maxConcurrent", 4, 1, 64),
-      callTimeoutSec: n("callTimeoutSec", 1800, 10, 4 * 3600),
-      reapIntervalSec: n("reapIntervalSec", 600, 30, 86_400),
+      caKey: isAbsolute(ca) ? ca : resolve(socketDir, ca),
+      certValidityMin: n("certValidityMin", 60, 5, 24 * 60),
+      maxConnections: n("maxConnections", 8, 1, 64),
     },
   };
 }
@@ -194,145 +190,172 @@ export function removeLegacyDeviceDirs(socketDir: string): string[] {
   return cleaned;
 }
 
-// --- calls to the VM -------------------------------------------------------
+// --- the certificate authority ---------------------------------------------
 
-/** Why a drone's request is refused before anything runs (HTTP 400). */
-export class BadCall extends Error {}
+/** Why a drone's request is refused (HTTP 400). */
+export class BadRequest extends Error {}
 
-/** Checks a drone's argv; returns it unchanged or throws BadCall. */
-export function validateArgs(args: unknown): string[] {
-  if (!Array.isArray(args) || args.length === 0) throw new BadCall("no subcommand (try: hatchery-sim help)");
-  if (args.length > MAX_ARGS) throw new BadCall(`at most ${MAX_ARGS} arguments`);
-  for (const a of args) {
-    if (typeof a !== "string") throw new BadCall("arguments must be strings");
-    if (a.includes("\0")) throw new BadCall("arguments must not contain NUL");
-    if (Buffer.byteLength(a) > MAX_ARG_BYTES) throw new BadCall(`an argument is longer than ${MAX_ARG_BYTES} bytes`);
+const ED25519_BLOB_LEN = 4 + 11 + 4 + 32;
+
+/**
+ * Checks an OpenSSH ed25519 public key line ("ssh-ed25519 AAAA… [comment]");
+ * returns "ssh-ed25519 <base64>" (comment dropped) and its SHA256 fingerprint.
+ */
+export function parsePublicKey(line: unknown): { key: string; fingerprint: string } {
+  if (typeof line !== "string" || line.length > 400) throw new BadRequest("publicKey must be one ssh-ed25519 public key line");
+  const m = /^ssh-ed25519 ([A-Za-z0-9+/]+={0,2})(?: [\x20-\x7e]*)?\n?$/.exec(line);
+  if (!m) throw new BadRequest("publicKey must be one ssh-ed25519 public key line (other key types are not signed)");
+  const blob = Buffer.from(m[1], "base64");
+  const type = "ssh-ed25519";
+  if (
+    blob.length !== ED25519_BLOB_LEN ||
+    blob.readUInt32BE(0) !== type.length ||
+    blob.subarray(4, 4 + type.length).toString("latin1") !== type ||
+    blob.readUInt32BE(4 + type.length) !== 32
+  ) {
+    throw new BadRequest("publicKey is not a valid ssh-ed25519 key");
   }
-  if (!(SUBCOMMANDS as readonly string[]).includes(args[0])) {
-    throw new BadCall(`unknown subcommand ${JSON.stringify(args[0])} (allowed: ${SUBCOMMANDS.join(", ")})`);
-  }
-  return args as string[];
+  const fingerprint = "SHA256:" + createHash("sha256").update(blob).digest("base64").replace(/=+$/, "");
+  return { key: `ssh-ed25519 ${m[1]}`, fingerprint };
 }
 
-/** One word per argument, only [A-Za-z0-9+/=] after the "x": safe to split on spaces on the VM. */
-export function encodeArg(a: string): string {
-  return "x" + Buffer.from(a, "utf8").toString("base64");
+export interface IssuedCert {
+  drone: string;
+  /** VM user = principal */
+  user: string;
+  keyId: string;
+  serial: string;
+  fingerprint: string;
+  validAfter: string;
+  validBefore: string;
+  /** The "-cert.pub" line, for CertificateFile. */
+  certificate: string;
+  /** By convention every drone works only here on the VM. */
+  workDir: string;
 }
 
-/** The remote command line (becomes SSH_ORIGINAL_COMMAND on the VM). */
-export function remoteCommand(drone: string, args: string[]): string[] {
-  if (!DRONE_RE.test(drone)) throw new BadCall(`invalid drone name ${JSON.stringify(drone)}`);
-  return ["run", drone, ...args.map(encodeArg)];
+function run(cmd: string, args: string[], timeoutMs = 15_000): Promise<{ code: number; out: string; err: string }> {
+  return new Promise((res) => {
+    execFile(cmd, args, { timeout: timeoutMs }, (error, stdout, stderr) => {
+      const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 255) : 0;
+      res({ code, out: String(stdout), err: String(stderr) || (error && code === 255 ? error.message : "") });
+    });
+  });
 }
 
-export function sshArgs(cfg: IosDeviceConfig, knownHosts: string, remote: string[]): string[] {
-  return [
-    "-i", cfg.manageKey,
-    "-p", String(cfg.port),
-    "-T",
-    "-o", "IdentitiesOnly=yes",
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=10",
-    "-o", "ServerAliveInterval=15",
-    "-o", "ServerAliveCountMax=4",
-    "-o", "StrictHostKeyChecking=accept-new",
-    "-o", "HashKnownHosts=no",
-    "-o", `UserKnownHostsFile=${knownHosts}`,
-    "-o", "LogLevel=ERROR",
-    "-l", cfg.user,
-    "--", cfg.host, ...remote,
-  ];
-}
-
-/** Starts the ssh process for one call; injectable for tests. */
-export type Runner = (cmd: string, args: string[]) => ChildProcess;
-const defaultRunner: Runner = (cmd, args) => spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
-
-export interface IosSimOptions {
+export interface IosCaOptions {
   cfg: IosDeviceConfig;
   socketDir: string;
-  sshBin?: string;
-  runner?: Runner;
+  sshKeygen?: string;
   log?: (msg: string) => void;
+  now?: () => number;
 }
 
-/** The host's single connection point to the VM. */
-export class IosSim {
+/** The host's CA for the VM: creates itself, signs drone keys. */
+export class IosCa {
   readonly cfg: IosDeviceConfig;
   private readonly socketDir: string;
-  private readonly sshBin: string;
-  private readonly runner: Runner;
+  private readonly keygen: string;
   readonly log: (msg: string) => void;
-  private timer: NodeJS.Timeout | null = null;
-  private lastReapError = "";
+  private readonly now: () => number;
+  private lastSerial = 0n;
 
-  constructor(o: IosSimOptions) {
+  constructor(o: IosCaOptions) {
     this.cfg = o.cfg;
     this.socketDir = o.socketDir;
-    this.sshBin = o.sshBin ?? "ssh";
-    this.runner = o.runner ?? defaultRunner;
+    this.keygen = o.sshKeygen ?? "ssh-keygen";
     this.log = o.log ?? ((m) => console.log(`[devices.ios] ${m}`));
+    this.now = o.now ?? Date.now;
   }
 
-  knownHostsPath(): string {
-    return join(devicesDir(this.socketDir), "known_hosts");
+  get publicKeyPath(): string {
+    return `${this.cfg.caKey}.pub`;
   }
 
-  /** Problems that make every call fail; null if a call can be tried. */
-  unavailable(): string | null {
-    if (!existsSync(this.cfg.manageKey)) return `the host key ${this.cfg.manageKey} is missing (see docs/devices.mdx, one-time setup)`;
+  /** The CA public key line (for the VM's TrustedUserCAKeys); null if there is none yet. */
+  publicKey(): string | null {
+    try {
+      return readFileSync(this.publicKeyPath, "utf8").trim();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Creates the CA key pair if missing. Returns a problem, or null when the CA is usable. */
+  async ensure(): Promise<string | null> {
+    if (existsSync(this.cfg.caKey) && existsSync(this.publicKeyPath)) return null;
+    if (existsSync(this.cfg.caKey) !== existsSync(this.publicKeyPath)) {
+      return `half a CA: ${this.cfg.caKey} and ${this.publicKeyPath} must both exist (restore or delete both)`;
+    }
+    mkdirSync(join(this.cfg.caKey, ".."), { recursive: true, mode: 0o700 });
+    const r = await run(this.keygen, ["-q", "-t", "ed25519", "-N", "", "-C", "hatchery-ios-ca", "-f", this.cfg.caKey]);
+    if (r.code !== 0) return `could not create the CA ${this.cfg.caKey}: ${(r.err || r.out).trim()}`;
+    this.log(`created the CA ${this.cfg.caKey}; install ${this.publicKeyPath} on the VM (docs/devices.mdx)`);
     return null;
   }
 
-  /** Starts `ssh ... run <drone> <args>`; the caller wires stdin/stdout/stderr and the exit. */
-  start(drone: string, args: string[]): ChildProcess {
-    mkdirSync(devicesDir(this.socketDir), { recursive: true, mode: 0o700 });
-    return this.runner(this.sshBin, sshArgs(this.cfg, this.knownHostsPath(), remoteCommand(drone, args)));
+  /** Problems that make issuance fail; null if it can be tried. */
+  unavailable(): string | null {
+    if (!existsSync(this.cfg.caKey)) return `the CA ${this.cfg.caKey} is missing (it is created at service start)`;
+    return null;
   }
 
-  /** `hatchery-sim reap` on the VM (the VM's own launchd job is the other half). */
-  reap(): Promise<{ code: number; out: string }> {
-    return new Promise((res) => {
-      if (this.unavailable()) return res({ code: 255, out: this.unavailable()! });
-      let child: ChildProcess;
-      try {
-        mkdirSync(devicesDir(this.socketDir), { recursive: true, mode: 0o700 });
-        child = this.runner(this.sshBin, sshArgs(this.cfg, this.knownHostsPath(), ["reap"]));
-      } catch (err) {
-        return res({ code: 255, out: err instanceof Error ? err.message : String(err) });
-      }
-      let out = "";
-      const t = setTimeout(() => child.kill("SIGKILL"), 120_000);
-      child.stdin?.end();
-      child.stdout?.on("data", (d) => (out += d));
-      child.stderr?.on("data", (d) => (out += d));
-      child.on("error", (err) => {
-        clearTimeout(t);
-        res({ code: 255, out: err.message });
-      });
-      child.on("close", (code) => {
-        clearTimeout(t);
-        res({ code: code ?? 255, out });
-      });
-    });
+  private nextSerial(): bigint {
+    const t = BigInt(this.now());
+    this.lastSerial = t > this.lastSerial ? t : this.lastSerial + 1n;
+    return this.lastSerial;
   }
 
-  startTimer(): void {
-    if (this.timer) return;
-    const tick = async () => {
-      const r = await this.reap();
-      const problem = r.code === 0 ? "" : `exit ${r.code}: ${r.out.trim().slice(0, 300)}`;
-      // Log once per distinct problem, not every 10 minutes.
-      if (problem && problem !== this.lastReapError) this.log(`reap on the VM failed (${problem}); retrying every ${Math.round(this.cfg.reapIntervalSec / 60)} min`);
-      else if (!problem && r.out.trim()) this.log(`reap: ${r.out.trim().replace(/\n/g, "; ")}`);
-      this.lastReapError = problem;
-    };
-    this.timer = setInterval(() => void tick(), this.cfg.reapIntervalSec * 1000);
-    this.timer.unref?.();
-  }
-
-  stop(): void {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = null;
+  /**
+   * Signs `publicKey` for principal cfg.user with key id = drone. Only pty and
+   * port forwarding are permitted (no agent or X11 forwarding). Valid from 5
+   * min ago (clock skew) for certValidityMin minutes. Logged.
+   */
+  async sign(drone: string, publicKey: unknown): Promise<IssuedCert> {
+    if (!DRONE_RE.test(drone)) throw new BadRequest(`invalid drone name ${JSON.stringify(drone)}`);
+    const { key, fingerprint } = parsePublicKey(publicKey);
+    const problem = this.unavailable();
+    if (problem) throw new Error(problem);
+    const tmpRoot = join(devicesDir(this.socketDir), "tmp");
+    mkdirSync(tmpRoot, { recursive: true, mode: 0o700 });
+    const tmp = mkdtempSync(join(tmpRoot, "sign-"));
+    try {
+      const pub = join(tmp, "key.pub");
+      writeFileSync(pub, `${key} ${drone}\n`, { mode: 0o600 });
+      const serial = this.nextSerial();
+      const now = this.now();
+      const from = new Date(now - 5 * 60_000);
+      const to = new Date(now + this.cfg.certValidityMin * 60_000);
+      const r = await run(this.keygen, [
+        "-q",
+        "-s", this.cfg.caKey,
+        "-I", drone,
+        "-n", this.cfg.user,
+        "-z", serial.toString(),
+        // relative to ssh-keygen's clock (= this host's); 5 min back for clock skew on the VM
+        "-V", `-5m:+${this.cfg.certValidityMin}m`,
+        "-O", "clear",
+        "-O", "permit-pty",
+        "-O", "permit-port-forwarding",
+        pub,
+      ]);
+      if (r.code !== 0) throw new Error(`ssh-keygen -s failed: ${(r.err || r.out).trim()}`);
+      const certificate = readFileSync(join(tmp, "key-cert.pub"), "utf8").trim();
+      const out: IssuedCert = {
+        drone,
+        user: this.cfg.user,
+        keyId: drone,
+        serial: serial.toString(),
+        fingerprint,
+        validAfter: from.toISOString(),
+        validBefore: to.toISOString(),
+        certificate,
+        workDir: `/Users/${this.cfg.user}/work/${drone}`,
+      };
+      this.log(`certificate for ${drone}: serial ${out.serial}, key ${fingerprint}, principal ${this.cfg.user}, valid until ${out.validBefore}`);
+      return out;
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }
 }

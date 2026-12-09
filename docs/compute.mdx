@@ -243,7 +243,7 @@ machine, remote port, supervisor and ssh pid, restarts), written under a lock di
 After a resize the notice tells the agent to start its forwards again on the new machine;
 the host side knows nothing about forwards.
 
-To look at such a forward in real iOS Safari, `hatchery-sim` (docs/devices.mdx, opt-in per drone) opens
+To look at such a forward in real iOS Safari, `ssh ios-dev hatchery-sim` (docs/devices.mdx, opt-in per drone) opens
 `http://<drone>.<tailnet domain>:<port>` on the iOS simulator VM.
 
 **Tailnet join is optional.** `compute.tailnet` (Headscale pre-auth keys, see
