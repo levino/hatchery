@@ -103,10 +103,10 @@ returns at once with `pid` and `log` (`/work/<you>/.hatchery-logs/<name>.log`); 
 
 **Seeing a service** (dev server, preview, DB UI): the machine is not in the tailnet, this drone is.
 `forward {action: "start"}` opens a supervised `ssh -L` from the drone to your first port
-(`$PORT_BASE`; or `port`, `remote_port`) and returns `http://<drone>:<port>` for the user. It
-restarts if it drops and stops by itself when the machine retires or is gone. `forward {action:
-"list"}` shows them, `{action: "stop", port}` ends one. Ports below 1024 and ports already used in
-the drone are refused.
+(`$PORT_BASE`; or `port`, `remote_port`) and returns `url` (`http://<drone>:<port>`) for the user
+and `urlIp` (the same with the drone's tailnet IP). It restarts if it drops and stops by itself
+when the machine retires or is gone. `forward {action: "list"}` shows them, `{action: "stop",
+port}` ends one. Ports below 1024 and ports already used in the drone are refused.
 
 ## Getting results back
 
@@ -186,17 +186,18 @@ The VM has room for **3** running simulators for all drones together, so:
 
 ```bash
 # 1. make the dev server reachable from the tailnet (it runs on the work machine):
-#    forward {action:"start", port:<your port>}  → url http://<drone>:<port>
-# 2. open it in Safari on this drone's own simulator and take a screenshot in one go:
-ssh ios-dev hatchery-sim open http://<drone>.levinkeller.local:<port>/ --shot - > shot.png
+#    forward {action:"start", port:<your port>}  → urlIp http://100.64.x.y:<port>
+# 2. open it in Safari on this drone's own simulator and take a screenshot in one go
+#    (it waits until the page stops changing; --wait 5 = exactly 5 s instead):
+ssh ios-dev hatchery-sim open http://100.64.x.y:<port>/ --shot - > shot.png
 ssh ios-dev hatchery-sim shot - > again.png          # another screenshot of the current state
 ssh ios-dev hatchery-sim record start                # ... interact ... then:
 ssh ios-dev hatchery-sim record stop - > flow.mov
 ssh ios-dev hatchery-sim status                      # your device(s), how many run on the VM
 ```
 
-- Use the tailnet name with the domain (`<drone>.levinkeller.local`), not `localhost`: Safari
-  runs on the VM. `<drone>` is the host part of the `url` that `forward` returns.
+- Use `urlIp`, not `url` and not `localhost`: Safari runs on the VM, and iOS cannot resolve
+  `*.local` names (`hatchery-sim open` rewrites such a URL to the IP itself if it can).
 - `-` writes screenshots and videos to stdout, i.e. straight into a file in the drone.
 - Every drone has its own device (named after the drone); `--model "iPhone 17 Pro"` gives another
   one. Parallel agents of this drone queue on it — use `open … --shot -` (atomic) rather than

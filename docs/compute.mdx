@@ -216,8 +216,10 @@ ssh -F ~/.ssh/hatchery-compute/config -N -o ExitOnForwardFailure=yes \
     -L 0.0.0.0:<port>:localhost:<remote_port> hc-<name>
 ```
 
-and reports `http://<drone>:<port>`, where `<drone>` is the drone's tailnet name
-(`tailscale status --json`, `Self.DNSName`, else `Self.HostName`, else the hostname).
+and reports `url` = `http://<drone>:<port>`, where `<drone>` is the drone's tailnet name
+(`tailscale status --json`, `Self.DNSName`, else `Self.HostName`, else the hostname), and
+`urlIp` = the same with the drone's tailnet IPv4 (`Self.TailscaleIPs`), for the iOS simulator:
+iOS treats `*.local` as mDNS and cannot open `<drone>.levinkeller.local`.
 
 - `{action: "start", port?, machine?, remote_port?}`: `machine` defaults to the active
   machine the session last saw; `port` to the first port of the session's range that is
@@ -243,8 +245,9 @@ machine, remote port, supervisor and ssh pid, restarts), written under a lock di
 After a resize the notice tells the agent to start its forwards again on the new machine;
 the host side knows nothing about forwards.
 
-To look at such a forward in real iOS Safari, `ssh ios-dev hatchery-sim` (docs/devices.mdx, opt-in per drone) opens
-`http://<drone>.<tailnet domain>:<port>` on the iOS simulator VM.
+To look at such a forward in real iOS Safari, `ssh ios-dev hatchery-sim open <urlIp>` (docs/devices.mdx, opt-in per
+drone) opens it on the iOS simulator VM; given a `*.local` URL, `hatchery-sim` resolves the name on the VM and
+opens the IP.
 
 **Tailnet join is optional.** `compute.tailnet` (Headscale pre-auth keys, see
 hatchery-v2) still works, but is off unless the block says `"enabled": true`. With it,

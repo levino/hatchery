@@ -550,3 +550,25 @@ test("1.15: a booting machine is shown as such in list, with a 'do not create an
     await s.close();
   }
 });
+
+test("forward: url with the tailnet name and urlIp with the tailnet IPv4 (for the iOS simulator)", async () => {
+  const bin = fs.mkdtempSync(path.join(tmp, "bin-"));
+  fs.writeFileSync(
+    path.join(bin, "tailscale"),
+    `#!/bin/sh\necho '{"Self":{"DNSName":"hatchery-org-app.levinkeller.local.","TailscaleIPs":["fd7a:115c::9","100.64.0.9"]}}'\n`,
+    { mode: 0o755 },
+  );
+  const env = { HATCHERY_COMPUTE_SSH: fakeSsh(), FAKE_SSH_LOG: path.join(tmp, "ssh-ip.log"), HATCHERY_AGENT_NAME: "orch-ip", PATH: `${bin}:${process.env.PATH}` };
+  const s = startShim(env);
+  try {
+    await s.tool("create", { reason: "x" });
+    const p = await freePort();
+    const st = await s.tool("forward", { action: "start", port: p });
+    assert.ok(!st.isError, st.data);
+    assert.equal(st.data.url, `http://hatchery-org-app.levinkeller.local:${p}`);
+    assert.equal(st.data.urlIp, `http://100.64.0.9:${p}`);
+    await s.tool("forward", { action: "stop", port: p });
+  } finally {
+    await s.close();
+  }
+});

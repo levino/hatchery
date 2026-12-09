@@ -63,6 +63,7 @@ case "${1:-}" in
     need "$2"
     [ "$(cut -d'|' -f1 "$D/devices/$2")" = Booted ] || { echo "device not booted" >&2; exit 149; }
     echo "$3" > "$D/url-$2"
+    rm -f "$D/shots-$2"
     sleep "${FAKE_OPEN_SLEEP:-0}"
     echo "$(date +%s.%N) $$ openurl-done $2" >> "$D/calls"
     ;;
@@ -72,7 +73,10 @@ case "${1:-}" in
     case "$3" in
       screenshot)
         # FAKE_SHOT_BINARY=1: start with the real PNG signature (binary-safety tests).
-        { [ -n "${FAKE_SHOT_BINARY:-}" ] && printf '\211PNG\r\n\032\n\000'; printf 'PNG %s %s\n' "$2" "$(cat "$D/url-$2" 2>/dev/null)"; } > "$4"
+        # FAKE_SHOT_LOADING=N: the first N screenshots after an openurl differ ("loading k"), as a page that is still loading.
+        k=$(($(cat "$D/shots-$2" 2>/dev/null || echo 0) + 1)); echo "$k" > "$D/shots-$2"
+        loading=""; [ "$k" -le "${FAKE_SHOT_LOADING:-0}" ] && loading=" loading $k"
+        { [ -n "${FAKE_SHOT_BINARY:-}" ] && printf '\211PNG\r\n\032\n\000'; printf 'PNG %s %s%s\n' "$2" "$(cat "$D/url-$2" 2>/dev/null)" "$loading"; } > "$4"
         echo "Wrote screenshot to: $4" >&2
         ;;
       recordVideo)

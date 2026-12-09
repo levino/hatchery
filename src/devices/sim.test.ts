@@ -32,6 +32,7 @@ function setup(extra: Record<string, string> = {}) {
     HATCHERY_SIM_CONF: join(dir, "none.conf"),
     HATCHERY_SIM_POLL_SEC: "1",
     HATCHERY_SIM_SHOT_WAIT_SEC: "0",
+    HATCHERY_SIM_SETTLE_POLL_SEC: "0",
     HATCHERY_DRONE: "hatchery-org-app",
     ...extra,
   };
@@ -104,11 +105,11 @@ describe("hatchery-sim", () => {
   });
 
   test("open boots, opens; --shot - writes the PNG to stdout; shot FILE prints the path", () => {
-    const o = sim(["open", "http://hatchery-org-app.levinkeller.local:3000/", "--shot", "-"]);
+    const o = sim(["open", "http://example.test:3000/", "--shot", "-"]);
     assert.equal(o.code, 0, o.err);
     const [d] = devices();
     assert.equal(d.state, "Booted");
-    assert.equal(o.out, `PNG ${d.udid} http://hatchery-org-app.levinkeller.local:3000/\n`);
+    assert.equal(o.out, `PNG ${d.udid} http://example.test:3000/\n`);
 
     const f = join(dir, "x.png");
     const s = sim(["shot", f]);
@@ -224,4 +225,33 @@ describe("hatchery-sim", () => {
     assert.match(r.err, /usage: hatchery-sim/);
   });
 
+  test("open: .local URLs are opened with the resolved IP (iOS cannot resolve .local); unresolvable stays as is", () => {
+    const resolver = join(dir, "resolve");
+    writeFileSync(resolver, '#!/bin/sh\n[ "$1" = hatchery-org-app.levinkeller.local ] && echo 100.64.0.9\n', { mode: 0o755 });
+    const o = sim(["open", "http://hatchery-org-app.levinkeller.local:3000/a?b=c#d"], { HATCHERY_SIM_RESOLVE: resolver });
+    assert.equal(o.code, 0, o.err);
+    assert.equal(o.out, `opened http://100.64.0.9:3000/a?b=c#d on org-app\n`);
+    assert.match(o.err, /iOS cannot resolve \.local/);
+    const https = sim(["open", "https://hatchery-org-app.levinkeller.local/"], { HATCHERY_SIM_RESOLVE: resolver });
+    assert.equal(https.out, `opened https://100.64.0.9/ on org-app\n`);
+    const plain = sim(["open", "http://100.64.0.7:5173/"], { HATCHERY_SIM_RESOLVE: resolver });
+    assert.equal(plain.out, `opened http://100.64.0.7:5173/ on org-app\n`);
+    const unknown = sim(["open", "http://other.levinkeller.local:1/"], { HATCHERY_SIM_RESOLVE: resolver });
+    assert.equal(unknown.code, 0, unknown.err);
+    assert.equal(unknown.out, `opened http://other.levinkeller.local:1/ on org-app\n`);
+    assert.match(unknown.err, /cannot resolve other\.levinkeller\.local/);
+  });
+
+  test("open --shot waits until the page stops changing; --wait SEC takes one shot after SEC", () => {
+    const loading = sim(["open", "http://example.test/slow", "--shot", "-"], { FAKE_SHOT_LOADING: "3" });
+    assert.equal(loading.code, 0, loading.err);
+    assert.match(loading.out, /^PNG \S+ http:\/\/example\.test\/slow\n$/);
+    const fixed = sim(["open", "http://example.test/fixed", "--shot", "-", "--wait", "0"], { FAKE_SHOT_LOADING: "3" });
+    assert.match(fixed.out, /^PNG \S+ http:\/\/example\.test\/fixed loading 1\n$/);
+    const never = sim(["open", "http://example.test/never", "--shot", "-"], { FAKE_SHOT_LOADING: "99", HATCHERY_SIM_SETTLE_MAX_SEC: "3" });
+    assert.equal(never.code, 0, never.err);
+    assert.match(never.err, /still changing after 3s/);
+    assert.match(sim(["open", "http://x/", "--wait", "abc"]).err, /whole seconds/);
+    assert.deepEqual(readdirSync(join(dir, "state/shots")).filter((f) => f.startsWith(".")), []);
+  });
 });

@@ -30,7 +30,11 @@ MODEL_DEFAULT=${HATCHERY_SIM_MODEL:-iPhone 17}
 WAIT_SEC=${HATCHERY_SIM_WAIT_SEC:-900}
 LOCK_WAIT_SEC=${HATCHERY_SIM_LOCK_WAIT_SEC:-600}
 POLL_SEC=${HATCHERY_SIM_POLL_SEC:-5}
-SHOT_WAIT_SEC=${HATCHERY_SIM_SHOT_WAIT_SEC:-3}
+SHOT_WAIT_SEC=${HATCHERY_SIM_SHOT_WAIT_SEC:-2}
+# open --shot without --wait: after SHOT_WAIT_SEC, screenshots every SETTLE_POLL_SEC until two in
+# a row are identical (the page has stopped changing), at most SETTLE_MAX_SEC.
+SETTLE_POLL_SEC=${HATCHERY_SIM_SETTLE_POLL_SEC:-1}
+SETTLE_MAX_SEC=${HATCHERY_SIM_SETTLE_MAX_SEC:-20}
 
 mkdir -p "$STATE/locks" "$STATE/used" "$STATE/devices" "$STATE/shots" "$STATE/rec" 2>/dev/null
 
@@ -48,7 +52,10 @@ usage: hatchery-sim <command> [--model "iPhone 17"]
   boot                boot it (waits if the VM already runs the maximum)
   open <url> [--shot FILE|-] [--wait SEC]
                       open the URL in Safari; with --shot also take a
-                      screenshot after SEC seconds (default 3), atomically
+                      screenshot, atomically: once the page has stopped
+                      changing (up to 20 s), or after exactly SEC seconds.
+                      http(s)://<name>.local URLs are opened with the
+                      name's IP (iOS cannot resolve .local names)
   shot [FILE|-]       screenshot (PNG); prints the path, or writes the PNG
                       to stdout with "-":  hatchery-sim shot - > x.png
   record start [FILE] start a screen recording (.mov)
@@ -268,6 +275,62 @@ reap_idle() {
 
 # --- commands ----------------------------------------------------------------
 
+# The IPv4 of a host name, as the VM resolves it (tailnet MagicDNS). Empty if unknown.
+resolve_ip() {
+  if [ -n "${HATCHERY_SIM_RESOLVE:-}" ]; then
+    "$HATCHERY_SIM_RESOLVE" "$1" 2>/dev/null | head -n 1
+    return 0
+  fi
+  ip=""
+  command -v dscacheutil >/dev/null 2>&1 && ip=$(dscacheutil -q host -a name "$1" 2>/dev/null | awk '/^ip_address:/ { print $2; exit }')
+  [ -z "$ip" ] && command -v getent >/dev/null 2>&1 && ip=$(getent ahostsv4 "$1" 2>/dev/null | awk '{ print $1; exit }')
+  [ -z "$ip" ] && command -v tailscale >/dev/null 2>&1 && ip=$(tailscale ip -4 "$1" 2>/dev/null | head -n 1)
+  echo "$ip"
+}
+
+# iOS treats *.local as mDNS and cannot open the tailnet names (<drone>.levinkeller.local):
+# http(s)://<name>.local[:port]/... becomes http(s)://<its IP>[:port]/...
+rewrite_local_url() {
+  host=$(printf '%s' "$1" | sed -n 's#^[Hh][Tt][Tt][Pp][Ss]\{0,1\}://\([^/:?#@]*\).*$#\1#p')
+  case "$host" in
+    *.local | *.local.) ;;
+    *) echo "$1"; return 0 ;;
+  esac
+  ip=$(resolve_ip "${host%.}")
+  case "$ip" in
+    *[!0-9.]* | "") say "cannot resolve $host on the VM; opening the URL as is (iOS usually cannot open .local names)"; echo "$1"; return 0 ;;
+  esac
+  new=$(printf '%s' "$1" | sed "s#^\([A-Za-z]*://\)[^/:?\#@]*#\1$ip#")
+  say "opening $new ($host: iOS cannot resolve .local names)"
+  echo "$new"
+}
+
+# Screenshot once the page has settled: two identical screenshots in a row (or SETTLE_MAX_SEC).
+settled_shot() {
+  sleep "$SHOT_WAIT_SEC"
+  a="$STATE/shots/.settle-$$-a.png" b="$STATE/shots/.settle-$$-b.png"
+  xcrun simctl io "$UDID" screenshot "$a" >/dev/null 2>"$STATE/shot.err" || { rm -f "$a"; die "screenshot failed: $(cat "$STATE/shot.err")"; }
+  waited=0 settled=""
+  while [ "$waited" -lt "$SETTLE_MAX_SEC" ]; do
+    sleep "$SETTLE_POLL_SEC"
+    waited=$((waited + SETTLE_POLL_SEC))
+    [ "$SETTLE_POLL_SEC" -gt 0 ] || waited=$((waited + 1))
+    xcrun simctl io "$UDID" screenshot "$b" >/dev/null 2>"$STATE/shot.err" || { rm -f "$a" "$b"; die "screenshot failed: $(cat "$STATE/shot.err")"; }
+    if cmp -s "$a" "$b"; then settled=1; break; fi
+    mv "$b" "$a"
+  done
+  [ -n "$settled" ] || say "the page was still changing after ${SETTLE_MAX_SEC}s; screenshot taken anyway"
+  out=$1
+  if [ "$out" = "-" ]; then
+    cat "$a"
+  else
+    [ -n "$out" ] || out="$STATE/shots/$NAME-$(date +%Y%m%d-%H%M%S).png"
+    cp "$a" "$out" || die "cannot write $out"
+    echo "$out"
+  fi
+  rm -f "$a" "$b"
+}
+
 do_shot() {
   out=$1
   if [ "$out" = "-" ]; then
@@ -290,13 +353,14 @@ case "$CMD" in
 esac
 [ $# -gt 0 ] && shift
 # --model may appear anywhere after the command.
-POS1="" POS2="" SHOT="" HAVE_SHOT="" WAIT=$SHOT_WAIT_SEC
+POS1="" POS2="" SHOT="" HAVE_SHOT="" WAIT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) [ $# -ge 2 ] || die "--model needs a value"; MODEL=$2; shift 2 ;;
     --model=*) MODEL=${1#--model=}; shift ;;
     --shot) HAVE_SHOT=1; if [ $# -ge 2 ]; then SHOT=$2; shift 2; else SHOT=""; shift; fi ;;
-    --wait) [ $# -ge 2 ] || die "--wait needs seconds"; WAIT=$2; shift 2 ;;
+    --wait) [ $# -ge 2 ] || die "--wait needs seconds"; WAIT=$2; shift 2
+      case "$WAIT" in "" | *[!0-9]*) die "--wait needs whole seconds" ;; esac ;;
     *) if [ -z "$POS1" ]; then POS1=$1; elif [ -z "$POS2" ]; then POS2=$1; else die "too many arguments: $1"; fi; shift ;;
   esac
 done
@@ -324,13 +388,16 @@ case "$CMD" in
     ensure_device
     lock_device
     ensure_booted
-    xcrun simctl openurl "$UDID" "$POS1" 2>"$STATE/open.err" || die "openurl failed: $(cat "$STATE/open.err")"
+    URL=$(rewrite_local_url "$POS1")
+    xcrun simctl openurl "$UDID" "$URL" 2>"$STATE/open.err" || die "openurl failed: $(cat "$STATE/open.err")"
     touch_used "$UDID"
-    if [ -n "$HAVE_SHOT" ]; then
+    if [ -n "$HAVE_SHOT" ] && [ -n "$WAIT" ]; then
       sleep "$WAIT"
       do_shot "$SHOT"
+    elif [ -n "$HAVE_SHOT" ]; then
+      settled_shot "$SHOT"
     else
-      echo "opened $POS1 on $NAME"
+      echo "opened $URL on $NAME"
     fi
     touch_used "$UDID"
     ;;

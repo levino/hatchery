@@ -402,16 +402,33 @@ function portAnswers(port) {
 }
 
 let hostNameCache = null;
+let hostIpCache;
+function tailscaleSelf() {
+  try {
+    const st = JSON.parse(execFileSync("tailscale", ["status", "--json"], { timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).toString());
+    return st.Self || null;
+  } catch {
+    return null;
+  }
+}
 /** This drone's name in the tailnet (MagicDNS name if any), else its hostname. */
 function droneHost() {
   if (hostNameCache) return hostNameCache;
-  let name = "";
-  try {
-    const st = JSON.parse(execFileSync("tailscale", ["status", "--json"], { timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).toString());
-    name = String((st.Self && (st.Self.DNSName || st.Self.HostName)) || "").replace(/\.$/, "");
-  } catch {}
+  const self = tailscaleSelf();
+  const name = String((self && (self.DNSName || self.HostName)) || "").replace(/\.$/, "");
   hostNameCache = name || os.hostname();
   return hostNameCache;
+}
+/**
+ * This drone's tailnet IPv4. The iOS simulator cannot open *.local names (iOS
+ * treats .local as mDNS), so forward also returns the URL with the IP.
+ */
+function droneIp() {
+  if (hostIpCache !== undefined) return hostIpCache;
+  const self = tailscaleSelf();
+  const ips = (self && Array.isArray(self.TailscaleIPs) ? self.TailscaleIPs : []).map(String);
+  hostIpCache = ips.find((ip) => /^\d+\.\d+\.\d+\.\d+$/.test(ip)) || null;
+  return hostIpCache;
 }
 
 function forwardView(f) {
@@ -421,6 +438,7 @@ function forwardView(f) {
     machine: f.machine,
     remotePort: f.remotePort,
     url: `http://${droneHost()}:${f.port}`,
+    ...(droneIp() ? { urlIp: `http://${droneIp()}:${f.port}` } : {}),
     running: sup,
     sshUp: sup && alive(f.sshPid),
     restarts: f.restarts || 0,
@@ -900,7 +918,8 @@ const TOOLS = [
       "the tailnet). action \"start\" {port?, machine?, remote_port?}: port defaults to the first free one of your folder's " +
       "range ($PORT_BASE from " + FOLDER + "/.hatchery-env), remote_port to port, machine to the active one; ports < 1024 " +
       "and ports already used in this drone are refused. The tunnel restarts if it drops, outlives this session and stops " +
-      "when the machine retires or is gone. \"list\": forwards with URL. \"stop\" {port}.",
+      "when the machine retires or is gone. \"list\": forwards with URL. \"stop\" {port}. `urlIp` is the same with this " +
+      "drone's tailnet IP: use it for the iOS simulator (iOS cannot resolve *.local names).",
     inputSchema: {
       type: "object",
       properties: {
