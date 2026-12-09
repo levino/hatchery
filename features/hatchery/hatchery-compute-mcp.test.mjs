@@ -50,7 +50,7 @@ before(async () => {
         const list = [...machines.values()].map((m) => {
           const r = retiring.get(m.name);
           if (booting.has(m.name)) return { ...m, active: false, retiring: false, ready: false, state: "booting", bootingSec: 42 };
-          return r ? { ...m, active: false, retiring: true, replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`ssh ${r} hatchery-workdir <agent>\` once, then \`git push ${r}:/work/<agent> HEAD:main\`.` } : { ...m, active: true, retiring: false };
+          return r ? { ...m, active: false, retiring: true, replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`ssh ${r} hatchery-workdir <agent>\` once, then \`git push --no-verify ${r}:/work/<agent> HEAD:refs/heads/main\`.` } : { ...m, active: true, retiring: false };
         });
         return json(200, { machines: list });
       }
@@ -58,7 +58,7 @@ before(async () => {
       if (req.method === "POST" && ex) {
         if (/PORT_BASE/.test(body.command)) return json(200, { exitCode: 0, stdout: `${portBase} ${portBase + 99}\n`, stderr: "" });
         const r = retiring.get(decodeURIComponent(ex[1]));
-        if (r) return json(200, { exitCode: 0, stdout: "ok\n", stderr: "", replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`git push ${r}:/work/<agent> HEAD:main\`.` });
+        if (r) return json(200, { exitCode: 0, stdout: "ok\n", stderr: "", replacedBy: r, notice: `This machine is retiring; the drone's machine is now ${r} (cx53). Push your branch to it: \`git push --no-verify ${r}:/work/<agent> HEAD:refs/heads/main\`.` });
         return json(200, { exitCode: 0, stdout: "ok\n", stderr: "" });
       }
       const rs = req.url.match(/^\/machines\/([^/]+)\/resize$/);
@@ -352,7 +352,7 @@ test("notices: exec on a retiring machine and list put them first, personalised"
     const e = await s.tool("exec", { machine: old, command: "true", workdir: "orch-a" });
     const text = e.content[0].text;
     assert.ok(text.startsWith(`NOTICE: This machine is retiring; the drone's machine is now ${fresh}`), text);
-    assert.match(text, /git push \S+:\/work\/orch-a HEAD:main/);
+    assert.match(text, /git push --no-verify \S+:\/work\/orch-a HEAD:refs\/heads\/main/);
     const l = await s.tool("list");
     assert.match(l.content[0].text, new RegExp(`^NOTICE: Active work machine: \\S+ \\(cx22\\)\\. Retiring: ${old} — move your work`));
     assert.notEqual(l.data.active, old);

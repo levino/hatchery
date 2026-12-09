@@ -49,9 +49,16 @@ say compute is not enabled for this drone, work locally (keep it light).
 ```bash
 git fetch origin && git rebase origin/main           # FIRST: your branch on the latest origin state
 ssh hc-mydrone-ab12 hatchery-workdir <you>           # once: push-ready git repo + .hatchery-env
-git push hc-mydrone-ab12:/work/<you> HEAD:main       # updates the checkout in /work/<you>
+git push --no-verify hc-mydrone-ab12:/work/<you> HEAD:refs/heads/main       # updates the checkout in /work/<you>
 ssh hc-mydrone-ab12 'cd /work/<you> && . ./.hatchery-env && eval "$(hatchery-node env)" && pnpm install && pnpm test'
 ```
+
+`--no-verify`: the repo's pre-push hooks would otherwise run their checks **in the drone**,
+which is exactly what the machine is for. `HEAD:refs/heads/main`: the full ref works even when
+the folder has no `main` yet.
+
+**The machine is yours:** install whatever you need (rustup, uv, apt …); it's gone with the
+machine.
 
 **Never push a stale branch.** A local `main` in a drone can be months old: always `git fetch
 origin` and work on a branch based on `origin/<default branch>` (check `git log -1 origin/main`)

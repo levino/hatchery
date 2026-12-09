@@ -4,7 +4,7 @@
  *
  * /work is a plain directory; every agent works in its own /work/<agent>, made
  * a git repo by `hatchery-workdir <agent>` (receive.denyCurrentBranch=updateInstead),
- * so a plain `git push <alias>:/work/<agent> HEAD:main` from the drone updates
+ * so a plain `git push --no-verify <alias>:/work/<agent> HEAD:refs/heads/main` from the drone updates
  * the checkout there. An older machine may still have /work itself as a repo;
  * the rescue script handles both.
  *

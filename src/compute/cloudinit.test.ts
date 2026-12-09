@@ -224,7 +224,7 @@ describe("hatchery-workdir", () => {
     git(drone, "add", "f");
     git(drone, "commit", "-q", "-m", "c");
     rmSync(join(d, "keep"));
-    git(drone, "push", "-q", d, "HEAD:main");
+    git(drone, "push", "-q", "--no-verify", d, "HEAD:refs/heads/main");
     assert.equal(readFileSync(join(d, "f"), "utf8"), "1");
     // .hatchery-env is git-excluded: the checkout stays clean
     assert.equal(git(d, "status", "--porcelain"), "");

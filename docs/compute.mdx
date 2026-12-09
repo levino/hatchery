@@ -96,7 +96,7 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
   `/work/<agent>`: `hatchery-workdir <agent>` (installed by cloud-init in
   `/usr/local/bin`) creates it as a git repo with
   `receive.denyCurrentBranch=updateInstead` and prints the path (idempotent), so
-  `git push hc-…:/work/<agent> HEAD:main` from the drone updates the checkout there.
+  `git push --no-verify hc-…:/work/<agent> HEAD:refs/heads/main` from the drone updates the checkout there.
   It also writes the folder's `.hatchery-env` (port range, compose project; see
   "Several orchestrators"). `exec` with `workdir` runs in `/work/<workdir>`, creates it
   the same way if missing (or if it has no `.hatchery-env` yet) and sources `.hatchery-env`.
@@ -390,7 +390,7 @@ that no longer exist.
     <line x1="10" y1="330" x2="850" y2="330" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
     <text x="14" y="346" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"WORK (each agent in /work/<agent>)"}</text>
     <line x1="70" y1="375" x2="776" y2="375" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
-    <text x="425" y="369" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… hatchery-workdir lead · git push hc-…:/work/lead HEAD:main"}</text>
+    <text x="425" y="369" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… hatchery-workdir lead · git push --no-verify hc-…:/work/lead HEAD:refs/heads/main"}</text>
     <line x1="70" y1="410" x2="776" y2="410" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
     <text x="425" y="404" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… 'cd /work/lead && pnpm install && pnpm test' · DOCKER_HOST"}</text>
     <line x1="780" y1="445" x2="74" y2="445" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2, strokeDasharray: "6 4"}} />
@@ -691,7 +691,7 @@ Machines are **deleted, never stopped** — stopped Hetzner servers are still bi
 ## Code flow (SSH only)
 
 1. Agents edit in their own worktrees of the drone's repo and push their branch to the
-   shared machine: `git push hc-<name>:/work/<agent> HEAD:main` (after
+   shared machine: `git push --no-verify hc-<name>:/work/<agent> HEAD:refs/heads/main` (after
    `ssh hc-<name> hatchery-workdir <agent>` once). Installs, builds and tests run there,
    with the folder's `.hatchery-env` sourced.
 2. Results come back the same way, promptly: `git fetch hc-<name>:/work/<agent> <branch>`

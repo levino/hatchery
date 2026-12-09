@@ -269,7 +269,7 @@ function presentMachine(m) {
     howToUse:
       `Shared work machine of this drone (other orchestrators use it too): work only in your folder ${FOLDER}. ` +
       `Once: \`ssh ${alias} hatchery-workdir ${AGENT}\` (also writes ${FOLDER}/.hatchery-env: your ports $PORT_BASE..$PORT_MAX ` +
-      `and COMPOSE_PROJECT_NAME). Push code: \`git push ${alias}:${FOLDER} HEAD:main\` (updates the checkout there), then ` +
+      `and COMPOSE_PROJECT_NAME). Push code: \`git push --no-verify ${alias}:${FOLDER} HEAD:refs/heads/main\` (updates the checkout there), then ` +
       `install/build/test there: \`ssh ${alias} 'cd ${FOLDER} && . ./.hatchery-env && eval "$(hatchery-node env)" && pnpm install && pnpm test'\` ` +
       `(exec with workdir "${AGENT}" does both for you; hatchery-node puts the Node version of the folder's .nvmrc / ` +
       `.node-version / package.json engines on PATH, with pnpm/yarn via corepack). Long-running things (dev server, watcher): ` +
@@ -725,7 +725,7 @@ const TOOLS = [
       "waits for it. When the default type has no capacity or hits the project limit, the host tries other locations and " +
       "(only if you did not pass type) other types of the same RAM — `note`/`placementNote` say so (\"asked cx53, got cpx51 " +
       "because ...\"); never a smaller machine. A 403 is a budget or Hetzner project limit: stop and ask. You work in " + AGENT_DIR + ": " +
-      "`ssh <sshAlias> hatchery-workdir " + AGENT + "` once, then `git push <sshAlias>:" + FOLDER + " HEAD:main` and run installs/" +
+      "`ssh <sshAlias> hatchery-workdir " + AGENT + "` once, then `git push --no-verify <sshAlias>:" + FOLDER + " HEAD:refs/heads/main` and run installs/" +
       "builds/tests there. Do not destroy it: the host deletes it when it is idle at the end of a paid hour. " +
       "There is no second machine: a different one (bigger, or a fresh one because this one is broken) only via resize.",
     inputSchema: {

@@ -533,7 +533,7 @@ export class ComputeService {
       replacedBy: cur.name,
       notice:
         `This machine is retiring; the drone's machine is now ${cur.name} (${cur.type}). Push your branch to it: ` +
-        `\`ssh ${cur.name} hatchery-workdir <agent>\` once, then \`git push ${cur.name}:/work/<agent> HEAD:main\`, and continue there. ` +
+        `\`ssh ${cur.name} hatchery-workdir <agent>\` once, then \`git push --no-verify ${cur.name}:/work/<agent> HEAD:refs/heads/main\`, and continue there. ` +
         `Port forwards to this machine stop; start them again on ${cur.name}. Fetch anything you still need from here soon: ` +
         `it is deleted once idle at the end of its paid hour.`,
     };
