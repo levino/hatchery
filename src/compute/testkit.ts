@@ -158,6 +158,7 @@ export function testConfig(over: Partial<ComputeConfig> = {}): ComputeConfig {
     retiringMaxMinutes: 15,
     rescueRetentionDays: 7,
     rescueMaxMbPerDrone: 2048,
+    firewall: null,
     ...over,
   };
 }

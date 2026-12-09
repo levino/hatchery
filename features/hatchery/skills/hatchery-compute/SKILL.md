@@ -106,7 +106,9 @@ returns at once with `pid` and `log` (`/work/<you>/.hatchery-logs/<name>.log`); 
 (`$PORT_BASE`; or `port`, `remote_port`) and returns `url` (`http://<drone>:<port>`) for the user
 and `urlIp` (the same with the drone's tailnet IP). It restarts if it drops and stops by itself
 when the machine retires or is gone. `forward {action: "list"}` shows them, `{action: "stop",
-port}` ends one. Ports below 1024 and ports already used in the drone are refused.
+port}` ends one. Ports below 1024 and ports already used in the drone are refused. `forward` is the
+**only** way in: the machine's firewall lets nothing but ssh from the host through, so a port
+on its public IP is never reachable, neither for you nor for the user.
 
 ## Getting results back
 

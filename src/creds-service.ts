@@ -43,6 +43,11 @@ const cm = compute ? new ComputeSocketManager(config.socketDir, compute) : null;
 if (computeCfg && !computeCfg.enabled) console.log(msg.computeDisabled);
 if (compute) {
   console.log(`Compute enabled: host ${computeCfg!.hostId}, ${computeCfg!.location}`);
+  // The worker firewall (Hetzner): ensured now, and again before a create if this fails.
+  compute.deps.provider
+    .prepare?.()
+    .then((line) => console.log(`[compute] ${line}`))
+    .catch((err) => console.error(`[compute] worker firewall: ${err instanceof Error ? err.message : String(err)} (create refuses until it works)`));
 }
 
 // --- devices.ios (optional, docs/devices.mdx): devices.sock for opted-in drones ---

@@ -5,6 +5,7 @@
  *
  * Error messages never contain token values.
  */
+import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { labelValue } from "./hetzner.ts";
@@ -150,6 +151,36 @@ export function loadComputeConfig(
     retiringMaxMinutes: num(raw, "retiringMaxMinutes", "", 15),
     rescueRetentionDays: num(raw, "rescueRetentionDays", "", 7),
     rescueMaxMbPerDrone: num(raw, "rescueMaxMbPerDrone", "", 2048),
+    firewall: loadFirewallConfig(raw.firewall),
     tailnet: loadTailnetConfig(raw.tailnet, env),
   };
+}
+
+/** compute.firewall: {enabled (true), name ("hatchery-workers"), sourceIps (detected)}. */
+function loadFirewallConfig(raw: unknown): { name: string; sourceIps?: string[] } | null {
+  if (raw === undefined) return { name: DEFAULT_FIREWALL };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) fail("firewall must be an object");
+  const o = raw as Record<string, unknown>;
+  if (o.enabled === false) return null;
+  const name = str(o, "name", "firewall.", DEFAULT_FIREWALL);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(name)) fail(`firewall.name "${name}" is not a valid name`);
+  if (o.sourceIps === undefined) return { name };
+  if (!Array.isArray(o.sourceIps) || !o.sourceIps.length || o.sourceIps.some((x) => typeof x !== "string" || !normalizeCidr(x))) {
+    fail('firewall.sourceIps must be a non-empty array of addresses or CIDRs, e.g. ["95.216.227.226/32", "2a01:4f9:2b:2107::/64"]');
+  }
+  return { name, sourceIps: [...new Set((o.sourceIps as string[]).map((x) => normalizeCidr(x)!))] };
+}
+
+const DEFAULT_FIREWALL = "hatchery-workers";
+
+/** "1.2.3.4" → "1.2.3.4/32", "2a01::1" → "2a01::1/128"; CIDRs kept; null if not an address. */
+export function normalizeCidr(s: string): string | null {
+  const [ip, bits, ...rest] = s.trim().split("/");
+  if (rest.length) return null;
+  const v = isIP(ip);
+  if (!v) return null;
+  const max = v === 4 ? 32 : 128;
+  if (bits === undefined) return `${ip}/${max}`;
+  if (!/^\d{1,3}$/.test(bits) || Number(bits) > max) return null;
+  return `${ip}/${Number(bits)}`;
 }

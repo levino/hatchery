@@ -2,7 +2,7 @@ import { test, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { HetznerApiError, HetznerProvider, classifyCreateError, labelValue, labelSelector } from "./hetzner.ts";
+import { HetznerApiError, HetznerProvider, classifyCreateError, firewallRules, labelValue, labelSelector } from "./hetzner.ts";
 
 const TOKEN = "secret-token-abc123";
 
@@ -370,4 +370,78 @@ test("POST /servers is retried on 429 but never on 5xx (server may already exist
   };
   assert.deepEqual(await provider().create(spec), { id: "7", ip: "1.2.3.4" });
   assert.equal(seen.length, 2);
+});
+
+test("firewall: created with ssh + icmp from the host only, applied by label selector, passed in create", async () => {
+  const src = ["95.216.227.226/32", "2a01:4f9:2b:2107::/64"];
+  const posted: Record<string, unknown>[] = [];
+  handler = (req) => {
+    if (req.method === "GET" && req.url.startsWith("/v1/firewalls?")) {
+      assert.match(req.url, /name=hatchery-workers/);
+      return { status: 200, body: { firewalls: [], meta: { pagination: { page: 1, next_page: null } } } };
+    }
+    if (req.method === "POST" && req.url === "/v1/firewalls") {
+      posted.push(JSON.parse(req.body));
+      return { status: 201, body: { firewall: { id: 12300717, name: "hatchery-workers", rules: [], applied_to: [] } } };
+    }
+    if (req.method === "POST" && req.url === "/v1/servers") {
+      assert.deepEqual(JSON.parse(req.body).firewalls, [{ firewall: 12300717 }]);
+      return { status: 201, body: { server: { id: 7, public_net: { ipv4: { ip: "1.2.3.4" }, ipv6: null } } } };
+    }
+    return { status: 404, body: { error: { code: "not_found", message: req.url } } };
+  };
+  const p = new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, firewall: { name: "hatchery-workers", sourceIps: src } });
+  assert.match(await p.prepare(), /firewall hatchery-workers \(id 12300717\) created: inbound ssh \+ icmp from 95\.216\.227\.226\/32, 2a01:4f9:2b:2107::\/64 only/);
+  assert.deepEqual(posted[0], {
+    name: "hatchery-workers",
+    rules: firewallRules(src),
+    apply_to: [{ type: "label_selector", label_selector: { selector: "hatchery.managed==true" } }],
+  });
+  assert.deepEqual(
+    (posted[0].rules as { protocol: string; port?: string; source_ips: string[] }[]).map((r) => [r.protocol, r.port ?? "", r.source_ips.join(",")]),
+    [["tcp", "22", src.join(",")], ["icmp", "", src.join(",")]],
+  );
+  assert.equal((await p.create({ name: "n", type: "cx53", image: "i", userData: "", labels: {} })).id, "7");
+  // the firewall is looked up once, not per create
+  assert.equal(seen.filter((s) => s.url.startsWith("/v1/firewalls")).length, 2);
+});
+
+test("firewall: an existing one (the live one) is kept when it matches, fixed when it does not", async () => {
+  const src = ["95.216.227.226/32", "2a01:4f9:2b:2107::/64"];
+  let fw = {
+    id: 12300717,
+    name: "hatchery-workers",
+    rules: firewallRules(src).map((r) => ({ ...r, source_ips: [...r.source_ips].reverse(), port: r.port ?? null })),
+    applied_to: [{ type: "label_selector", label_selector: { selector: "hatchery.managed=true" } }],
+  };
+  const actions: string[] = [];
+  handler = (req) => {
+    if (req.method === "GET") return { status: 200, body: { firewalls: [fw], meta: { pagination: { page: 1, next_page: null } } } };
+    actions.push(`${req.url} ${req.body}`);
+    return { status: 201, body: { actions: [] } };
+  };
+  const mk = (ips: string[]) => new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, firewall: { name: "hatchery-workers", sourceIps: ips } });
+  assert.match(await mk(src).prepare(), /\(id 12300717\) up to date: inbound ssh \+ icmp from .* only, applied/);
+  // detected sources are used (and said to be detected)
+  const det = new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, firewall: { name: "hatchery-workers", detectSourceIps: async () => src } });
+  assert.match(await det.prepare(), /up to date: .* \(detected; set compute\.firewall\.sourceIps to pin them\)/);
+  assert.deepEqual(actions, []);
+  // another host address and no selector: rules replaced, selector applied
+  fw = { ...fw, applied_to: [] };
+  assert.match(await mk(["198.51.100.7/32"]).prepare(), /rules updated, applied to the label selector/);
+  assert.equal(actions.length, 2);
+  assert.match(actions[0], /^\/v1\/firewalls\/12300717\/actions\/set_rules .*198\.51\.100\.7\/32/);
+  assert.match(actions[1], /^\/v1\/firewalls\/12300717\/actions\/apply_to_resources .*hatchery\.managed==true/);
+});
+
+test("firewall: create refuses when the firewall cannot be set up (no unprotected machine)", async () => {
+  handler = (req) => {
+    if (req.url.startsWith("/v1/firewalls")) return { status: 403, body: { error: { code: "forbidden", message: "token is read-only" } } };
+    throw new Error(`unexpected ${req.method} ${req.url}`);
+  };
+  const p = new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, firewall: { name: "hatchery-workers", sourceIps: ["198.51.100.7/32"] } });
+  await assert.rejects(p.create({ name: "n", type: "cx53", image: "i", userData: "", labels: {} }), /cannot set up the worker firewall hatchery-workers, no machine created/);
+  assert.ok(!seen.some((s) => s.url === "/v1/servers"));
+  const none = new HetznerProvider({ token: TOKEN, location: "nbg1", baseUrl, retryDelayMs: 1, firewall: { name: "hatchery-workers", detectSourceIps: async () => [] } });
+  await assert.rejects(none.prepare(), /no source addresses found for the hatchery host \(set compute\.firewall\.sourceIps\)/);
 });

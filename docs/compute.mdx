@@ -221,6 +221,10 @@ and reports `url` = `http://<drone>:<port>`, where `<drone>` is the drone's tail
 `urlIp` = the same with the drone's tailnet IPv4 (`Self.TailscaleIPs`), for the iOS simulator:
 iOS treats `*.local` as mDNS and cannot open `<drone>.levinkeller.local`.
 
+`forward` is the only way to a service on a machine: every worker gets the cloud firewall
+`hatchery-workers` (see "Worker firewall" below), which lets only ssh and ping from the
+hatchery host in.
+
 - `{action: "start", port?, machine?, remote_port?}`: `machine` defaults to the active
   machine the session last saw; `port` to the first port of the session's range that is
   not forwarded yet (`$PORT_BASE`, read through `exec` from its `.hatchery-env`);
@@ -252,6 +256,28 @@ opens the IP.
 **Tailnet join is optional.** `compute.tailnet` (Headscale pre-auth keys, see
 hatchery-v2) still works, but is off unless the block says `"enabled": true`. With it,
 `list` shows `tailnetHost` and services are reachable directly as well.
+
+## Worker firewall
+
+Every worker is created with the Hetzner Cloud Firewall `hatchery-workers` (`compute.firewall`):
+inbound **tcp/22 and icmp only, only from the hatchery host** (its public IPv4 as /32, its IPv6
+/64); everything else inbound is dropped. Outbound is unrestricted.
+
+- At service start the creds-service creates the firewall by name, or brings an existing one to
+  exactly these rules (`set_rules`) and applies it to the label selector
+  `hatchery.managed==true` (`apply_to_resources`). Log: `[compute] firewall hatchery-workers (id
+  …) up to date|created|rules updated: …`.
+- `create` also passes `firewalls: [id]`, so a new server is never open, not even until the
+  selector catches it. If the firewall cannot be set up, `create` refuses ("no machine
+  created").
+- Sources: `compute.firewall.sourceIps` (addresses or CIDRs; **set them**), else detected at
+  start: the public addresses of the container's interfaces (global IPv4 as /32, global IPv6
+  as its /64; none on the default bridge network of the creds container), else what
+  `api.ipify.org` / `api6.ipify.org` see — the address the work machines see the host's ssh
+  come from. The log line says "(detected …)". Nothing found → the firewall is not touched and
+  `create` refuses until `sourceIps` is set.
+- `"firewall": {"enabled": false}` turns it off; `"name"` picks another firewall.
+- Services on a machine are reached only through `forward` (ssh from the drone).
 
 ## Load, billing and idle view
 

@@ -75,6 +75,11 @@ export interface ProviderMachine {
 
 export interface ComputeProvider {
   readonly name: string;
+  /**
+   * Called once at service start: e.g. ensure the cloud firewall (Hetzner). Returns
+   * a line for the log. create() does the same lazily if this failed or was not called.
+   */
+  prepare?(): Promise<string>;
   offers(): Promise<Offer[]>;
   create(spec: CreateSpec): Promise<{ id: string; ip: string }>;
   /** Idempotent: deleting an unknown id resolves. Deletes, never stops (stopped servers are billed). */
@@ -143,6 +148,11 @@ export interface ComputeConfig {
   rescueRetentionDays: number;
   /** Cap for all rescue bundles of one drone, oldest deleted first. Default 2048. */
   rescueMaxMbPerDrone: number;
+  /**
+   * compute.firewall: the cloud firewall every worker gets (inbound ssh + icmp from sourceIps
+   * only). null = none. sourceIps absent = the host's public addresses, detected at start.
+   */
+  firewall: { name: string; sourceIps?: string[] } | null;
   /** compute.tailnet (src/compute/tailnet.ts); null/absent = machines don't join the tailnet. */
   tailnet?: TailnetConfig | null;
 }

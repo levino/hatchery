@@ -17,6 +17,32 @@ export interface HetznerOptions {
   retryDelayMs?: number;
   /** Types with a smaller disk are not offered (the docker-ce image needs 40 GB). Default 40. */
   minDiskGb?: number;
+  /**
+   * Cloud firewall for every worker: inbound tcp/22 and icmp from sourceIps only, applied by
+   * label selector hatchery.managed=true and passed in every create (no unprotected window).
+   */
+  firewall?: { name: string; sourceIps?: string[]; detectSourceIps?: () => Promise<string[]> } | null;
+}
+
+/** Inbound rules of the worker firewall: ssh and ping from the hatchery host only. */
+export function firewallRules(sourceIps: string[]) {
+  return [
+    { direction: "in", protocol: "tcp", port: "22", source_ips: [...sourceIps], destination_ips: [], description: "ssh from the hatchery host" },
+    { direction: "in", protocol: "icmp", source_ips: [...sourceIps], destination_ips: [], description: "ping from the hatchery host" },
+  ];
+}
+
+const FIREWALL_SELECTOR = "hatchery.managed==true";
+
+interface HetznerFirewall {
+  id: number;
+  name: string;
+  rules: { direction: string; protocol: string; port?: string | null; source_ips?: string[] }[];
+  applied_to: { type: string; label_selector?: { selector: string } }[];
+}
+
+function ruleKey(r: { direction: string; protocol: string; port?: string | null; source_ips?: string[] }): string {
+  return [r.direction, r.protocol, r.port ?? "", [...(r.source_ips ?? [])].sort().join(",")].join("|");
 }
 
 const DEFAULT_BASE_URL = "https://api.hetzner.cloud/v1";
@@ -95,6 +121,9 @@ export class HetznerProvider implements ComputeProvider {
   private readonly fetchFn: typeof fetch;
   private readonly retryDelayMs: number;
   private readonly minDiskGb: number;
+  private readonly firewall: { name: string; sourceIps?: string[]; detectSourceIps?: () => Promise<string[]> } | null;
+  private sourceIps: string[] | null = null;
+  private firewallId: number | null = null;
 
   constructor(opts: HetznerOptions) {
     this.token = opts.token;
@@ -103,6 +132,63 @@ export class HetznerProvider implements ComputeProvider {
     this.fetchFn = opts.fetch ?? fetch;
     this.retryDelayMs = opts.retryDelayMs ?? 500;
     this.minDiskGb = opts.minDiskGb ?? 40;
+    this.firewall = opts.firewall ?? null;
+  }
+
+  async prepare(): Promise<string> {
+    if (!this.firewall) return "no cloud firewall for workers (compute.firewall.enabled is false)";
+    const { id, changed, sourceIps } = await this.ensureFirewall();
+    return (
+      `firewall ${this.firewall.name} (id ${id}) ${changed.length ? changed.join(", ") : "up to date"}: ` +
+      `inbound ssh + icmp from ${sourceIps.join(", ")} only` +
+      `${this.firewall.sourceIps ? "" : " (detected; set compute.firewall.sourceIps to pin them)"}, applied to ${FIREWALL_SELECTOR}`
+    );
+  }
+
+  /**
+   * Creates the worker firewall, or brings an existing one (by name) to the configured
+   * rules and label selector. Rules are replaced as a whole: the firewall is hatchery's.
+   */
+  async ensureFirewall(): Promise<{ id: number; changed: string[]; sourceIps: string[] }> {
+    const fw = this.firewall;
+    if (!fw) throw new Error("no firewall configured");
+    let sourceIps = fw.sourceIps ?? this.sourceIps;
+    if (!sourceIps) {
+      sourceIps = fw.detectSourceIps ? await fw.detectSourceIps().catch(() => []) : [];
+      if (sourceIps.length) this.sourceIps = sourceIps;
+    }
+    if (!sourceIps.length) {
+      throw new Error(`firewall ${fw.name}: no source addresses found for the hatchery host (set compute.firewall.sourceIps)`);
+    }
+    const rules = firewallRules(sourceIps);
+    const applyTo = [{ type: "label_selector", label_selector: { selector: FIREWALL_SELECTOR } }];
+    const found = await this.getAll<HetznerFirewall>("/firewalls", "firewalls", `name=${encodeURIComponent(fw.name)}`);
+    const existing = found.find((f) => f.name === fw.name);
+    const changed: string[] = [];
+    let id: number;
+    if (!existing) {
+      const res = (await this.request("POST", "/firewalls", { name: fw.name, rules, apply_to: applyTo })) as { firewall: HetznerFirewall };
+      id = res.firewall.id;
+      changed.push("created");
+    } else {
+      id = existing.id;
+      const want = rules.map(ruleKey).sort().join(";");
+      const have = (existing.rules ?? []).map(ruleKey).sort().join(";");
+      if (want !== have) {
+        await this.request("POST", `/firewalls/${id}/actions/set_rules`, { rules });
+        changed.push("rules updated");
+      }
+      const norm = (s: string) => s.replace(/\s/g, "").replace(/(^|,)([^=!,]+)=(?!=)/g, "$1$2==");
+      const applied = (existing.applied_to ?? []).some(
+        (a) => a.type === "label_selector" && a.label_selector && norm(a.label_selector.selector) === FIREWALL_SELECTOR,
+      );
+      if (!applied) {
+        await this.request("POST", `/firewalls/${id}/actions/apply_to_resources`, { apply_to: applyTo });
+        changed.push("applied to the label selector");
+      }
+    }
+    this.firewallId = id;
+    return { id, changed, sourceIps };
   }
 
   async offers(): Promise<Offer[]> {
@@ -143,6 +229,15 @@ export class HetznerProvider implements ComputeProvider {
   }
 
   async create(spec: CreateSpec): Promise<{ id: string; ip: string }> {
+    // The firewall goes into the create call itself: the label selector alone would leave the
+    // new server open until Hetzner applies it. No firewall, no machine.
+    if (this.firewall && this.firewallId === null) {
+      try {
+        await this.ensureFirewall();
+      } catch (err) {
+        throw new Error(`cannot set up the worker firewall ${this.firewall.name}, no machine created: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     const body = {
       name: spec.name,
       server_type: spec.type,
@@ -152,6 +247,7 @@ export class HetznerProvider implements ComputeProvider {
       labels: spec.labels,
       start_after_create: true,
       public_net: { enable_ipv4: true, enable_ipv6: true },
+      ...(this.firewallId !== null ? { firewalls: [{ firewall: this.firewallId }] } : {}),
     };
     const res = (await this.request("POST", "/servers", body)) as { server: HetznerServer };
     return { id: String(res.server.id), ip: serverIp(res.server) };

@@ -919,7 +919,8 @@ const TOOLS = [
       "range ($PORT_BASE from " + FOLDER + "/.hatchery-env), remote_port to port, machine to the active one; ports < 1024 " +
       "and ports already used in this drone are refused. The tunnel restarts if it drops, outlives this session and stops " +
       "when the machine retires or is gone. \"list\": forwards with URL. \"stop\" {port}. `urlIp` is the same with this " +
-      "drone's tailnet IP: use it for the iOS simulator (iOS cannot resolve *.local names).",
+      "drone's tailnet IP: use it for the iOS simulator (iOS cannot resolve *.local names). Services on the machine are " +
+      "reachable ONLY through forward (its firewall allows nothing but ssh from the host).",
     inputSchema: {
       type: "object",
       properties: {

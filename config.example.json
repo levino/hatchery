@@ -28,6 +28,10 @@
     "retiringMaxMinutes": 15,
     "rescueRetentionDays": 7,
     "rescueMaxMbPerDrone": 2048,
+    "firewall": {
+      "name": "hatchery-workers",
+      "sourceIps": ["95.216.227.226/32", "2a01:4f9:2b:2107::/64"]
+    },
     "tailnet": {
       "enabled": true,
       "headscaleUrl": "https://headscale.example.com",
