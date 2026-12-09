@@ -45,6 +45,7 @@ function fakeAdmin() {
         idleMinutes: 20,
         hourEndMinutes: 8,
         upgradeAfterMinutes: 45,
+        retiringMaxMinutes: 15,
       };
     },
     listAll: async (opts = {}) => {

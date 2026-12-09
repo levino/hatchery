@@ -123,7 +123,9 @@ the drone are refused.
   machine of the same type; say what is broken in `reason`. Not for anything else.
 - After `resize` the new machine (new name and alias) is the drone's work machine. Nothing is
   copied: every agent pushes its branch to the new machine's folder and continues there; start
-  your forwards again there. The old one is `retiring` and goes away by itself once idle. Any
+  your forwards again there **right away**: the old one is `retiring` and is deleted as soon as
+  nobody has an SSH session on it, at the latest 15 minutes after the resize (unpushed work is
+  rescued into a bundle on the drone, but don't rely on it). Any
   `exec`/`list` on it carries a `NOTICE:` naming the new machine — follow it.
 - Briefly busy is fine; a machine at its limit for a few minutes is not a reason to resize.
 

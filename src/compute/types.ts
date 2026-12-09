@@ -133,6 +133,12 @@ export interface ComputeConfig {
   hourEndMinutes: number;
   /** upgradeSuggested once load5 >= cores for this long. Default 45. */
   upgradeAfterMinutes: number;
+  /**
+   * A retiring machine (replaced by resize) is deleted as soon as a sample shows no
+   * SSH session, and at the latest this many minutes after it retired — whatever
+   * its paid hour (rescue first, as always).
+   */
+  retiringMaxMinutes: number;
   /** Rescue bundles older than this are deleted. Default 7. */
   rescueRetentionDays: number;
   /** Cap for all rescue bundles of one drone, oldest deleted first. Default 2048. */

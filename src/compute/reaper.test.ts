@@ -192,15 +192,37 @@ test("reaper orphaned: only at the end of the paid hour; any live run that used 
   }
 });
 
-test("reaper: a retiring machine is deleted once idle at its hour end; the new one stays", async () => {
+test("reaper: a retiring machine goes as soon as it is idle (after a short grace), not at its hour end; rescued first", async () => {
   const { k, load } = loadKit();
   try {
     const old = await machine(k);
     k.clock.t = T0 + 10 * MIN;
     const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
+    load.current = { ...IDLE, ssh: 1 };
+    assert.deepEqual((await reapAt(k, 12)).actions, [], "an SSH session is still open");
     load.current = IDLE;
-    const r = await reapAt(k, 52);
-    assert.deepEqual(r.actions.map((a) => [a.name, a.rule]), [[old.name, "idle-hour-end"]]);
+    assert.deepEqual((await reapAt(k, 11)).actions, [], "idle, but within the grace");
+    const r = await reapAt(k, 14);
+    assert.deepEqual(r.actions.map((a) => [a.name, a.rule, a.done]), [[old.name, "retired", true]]);
+    assert.match(r.actions[0].detail, /retiring for 4 min, no SSH session in the last sample/);
+    assert.ok(k.ssh.calls.some((c) => c.host === old.ip && c.command.includes("/var/lib/hatchery/rescue")), "rescue ran before the delete");
+    assert.equal(k.ledger.machine(fresh.name)!.destroyedAt, undefined, "the active machine waits for its hour end");
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("reaper: a busy retiring machine is deleted after retiringMaxMinutes anyway; the active one is not", async () => {
+  const { k, load } = loadKit();
+  try {
+    const old = await machine(k);
+    k.clock.t = T0 + 10 * MIN;
+    const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
+    load.current = { load1: 9, load5: 9, ssh: 2 };
+    assert.deepEqual((await reapAt(k, 24)).actions, []);
+    const r = await reapAt(k, 25);
+    assert.deepEqual(r.actions.map((a) => [a.name, a.rule]), [[old.name, "retired"]]);
+    assert.match(r.actions[0].detail, /retiring for 15 min \(max 15\)/);
     assert.equal(k.ledger.machine(fresh.name)!.destroyedAt, undefined);
   } finally {
     k.cleanup();

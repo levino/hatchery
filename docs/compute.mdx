@@ -118,7 +118,9 @@ Machine names already start with `hc-`, so the alias is the machine name itself.
   `cpx51`/`ccx33` also move up to `ccx43`.
 - **`resize`** creates the bigger machine (it becomes the work machine) and marks the
   old one `retiring`: still reachable, no longer handed out by `create`, deleted by the
-  reaper once idle at the end of its paid hour. Nothing is copied — every agent pushes
+  reaper as soon as it is idle — no SSH session in a sample, after a 3-minute grace — and
+  at the latest `retiringMaxMinutes` (15) after it retired, whatever its paid hour (rescue
+  first). Nothing is copied — every agent pushes
   its branch to the new machine. Old and new together need `maxMachinesPerDrone` ≥ 2
   (the default). It needs a `reason`; a different type is refused unless the current
   machine shows `upgradeSuggested` or the caller passes `override: true` — see "Several
@@ -271,7 +273,7 @@ ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machi
     <tr><td><code>agents</code></td><td>agents (runs) that got the machine from <code>create</code> or ran <code>exec</code> on it in the last 15 min (name from <code>agent</code>, else the exec <code>workdir</code>, else <code>run-…</code>). Plain <code>ssh</code> from Bash is not attributed</td></tr>
     <tr><td><code>workDirs</code></td><td>folders in <code>/work</code> at the last sample</td></tr>
     <tr><td><code>upgradeSuggested, upgradeReason, suggestedType</code></td><td><code>atLimitMinutes ≥ upgradeAfterMinutes</code> or <code>oomKills60m ≥ 2</code>; next type on the path above that is offered</td></tr>
-    <tr><td><code>retiring</code></td><td>replaced by a newer machine; deleted once idle at its hour end</td></tr>
+    <tr><td><code>retiring</code></td><td>replaced by a newer machine; deleted once idle (no SSH session), at the latest 15 min after it retired</td></tr>
     <tr><td><code>active</code></td><td>the drone's current work machine (live, ready, not retiring, newest) — the one <code>create</code> hands out</td></tr>
     <tr><td><code>createdBecause</code></td><td>why the machine exists (first machine, no active machine, <code>upgradeSuggested on …</code>, <code>override: &lt;reason&gt;</code>)</td></tr>
     <tr><td><code>notice, replacedBy</code></td><td>only on retiring machines: where the drone's work moved, and what to do (see "Several orchestrators")</td></tr>
@@ -428,7 +430,7 @@ that no longer exist.
               "maxCores": 32, "maxHours": 12, "defaultHours": 10 },
   "bootTimeoutSec": 600, "runStaleSec": 900, "reapIntervalSec": 300,
   "defaultType": "cx53", "idleMinutes": 20, "hourEndMinutes": 8,
-  "upgradeAfterMinutes": 45, "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
+  "upgradeAfterMinutes": 45, "retiringMaxMinutes": 15, "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
 }
 ```
 
@@ -519,10 +521,15 @@ current paid hour — deleting earlier would save nothing, the hour is paid anyw
 4. *idle-hour-end* (soft) — `idleMinutes ≥ compute.idleMinutes` (20), with a sample not older
    than max(15 min, 3 × `reapIntervalSec`). An unreachable machine is therefore never
    deleted as idle; expiry still applies.
-5. *foreign* (hard) — at the provider but not live in the ledger (lost, or its record was
+5. *retired* (hard) — only for **retiring** machines (replaced by `resize`): as soon as a
+   sample taken after it retired shows no SSH session (not in its first 3 minutes), at the
+   latest `retiringMaxMinutes` (15) after it retired, busy or not. The hour-end rule is for
+   the drone's active machine only; a retiring one is not worth the rest of its hour.
+6. *foreign* (hard) — at the provider but not live in the ledger (lost, or its record was
    already closed) and older than `bootTimeoutSec`.
 
-Retiring machines follow the same rules (in practice: idle-hour-end once agents moved).
+Retiring machines are judged by *expired*, *boot-timeout* and *retired* only. The rescue
+runs before every delete, so work left on a retiring machine ends up in a bundle.
 
 **The provider project may hold unrelated servers.** Every list and delete — reaper,
 agent `destroy`, `hatchery compute destroy` — goes through one helper that queries with

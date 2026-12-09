@@ -16,6 +16,11 @@
  *                        e.g. after a service restart cut its boot probe short
  *   soft  orphaned       its drone no longer runs, or no run that used it is alive
  *   soft  idle-hour-end  idle for >= cfg.idleMinutes (needs a fresh sample)
+ *   hard  retired        a retiring machine (replaced by resize): as soon as a sample
+ *                        taken after it retired shows no SSH session (not in its
+ *                        first RETIRED_GRACE_MIN minutes), at the latest
+ *                        retiringMaxMinutes after it retired — not waiting for the
+ *                        end of its paid hour (that rule is for the ACTIVE machine)
  *   hard  foreign        at the provider, not live in the ledger, older than bootTimeoutSec
  * Ledger records that are live but gone at the provider are marked "vanished".
  *
@@ -30,7 +35,7 @@ import type { MachineRecord } from "./types.ts";
 import { destroyRecord, markReady, ownMachines, makeRedactor, type ComputeDeps } from "./service.ts";
 import { msg } from "../zerg.ts";
 
-export type ReapRule = "expired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "foreign" | "vanished";
+export type ReapRule = "expired" | "retired" | "idle-hour-end" | "orphaned" | "boot-timeout" | "foreign" | "vanished";
 
 export interface ReapAction {
   name: string;
@@ -56,6 +61,8 @@ export interface ReapReport {
 }
 
 const BOOT_GRACE_SEC = 60;
+/** A retiring machine is not deleted for being idle in its first minutes. */
+const RETIRED_GRACE_MIN = 3;
 /** Last readiness probe before a boot-timeout delete. */
 const ADOPT_PROBE_SEC = 15;
 /** A record younger than this may legitimately not be listed yet. */
@@ -85,7 +92,18 @@ export function judge(
     }
     return null;
   }
-  // Soft rules: only at the end of the paid hour.
+  if (rec.retiring) {
+    const since = Date.parse(rec.retiredAt ?? rec.readyAt);
+    const mins = Math.floor((now.getTime() - since) / 60_000);
+    if (mins >= cfg.retiringMaxMinutes) return { rule: "retired", detail: `retiring for ${mins} min (max ${cfg.retiringMaxMinutes})` };
+    const last = rec.samples?.at(-1);
+    // A short grace so agents that were just told to move can finish their last command.
+    if (mins >= RETIRED_GRACE_MIN && last && Date.parse(last.at) >= since && sampleFresh(rec, now, cfg) && last.sshSessions === 0) {
+      return { rule: "retired", detail: `retiring for ${mins} min, no SSH session in the last sample` };
+    }
+    return null;
+  }
+  // Soft rules: only at the end of the paid hour (the drone's active machine).
   const { minutesLeft } = paidHour(rec, now);
   if (minutesLeft > cfg.hourEndMinutes) return null;
   const left = `${Math.round(minutesLeft * 10) / 10} min left in the paid hour`;

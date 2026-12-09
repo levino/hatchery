@@ -155,6 +155,7 @@ export function testConfig(over: Partial<ComputeConfig> = {}): ComputeConfig {
     idleMinutes: 20,
     hourEndMinutes: 8,
     upgradeAfterMinutes: 45,
+    retiringMaxMinutes: 15,
     rescueRetentionDays: 7,
     rescueMaxMbPerDrone: 2048,
     ...over,

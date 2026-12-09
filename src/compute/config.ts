@@ -147,6 +147,7 @@ export function loadComputeConfig(
     idleMinutes: num(raw, "idleMinutes", "", 20),
     hourEndMinutes,
     upgradeAfterMinutes: num(raw, "upgradeAfterMinutes", "", 45),
+    retiringMaxMinutes: num(raw, "retiringMaxMinutes", "", 15),
     rescueRetentionDays: num(raw, "rescueRetentionDays", "", 7),
     rescueMaxMbPerDrone: num(raw, "rescueMaxMbPerDrone", "", 2048),
     tailnet: loadTailnetConfig(raw.tailnet, env),
