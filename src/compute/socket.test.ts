@@ -59,24 +59,17 @@ test("socket: mode 0666 at <socketDir>/<drone>/compute.sock", async () => {
   });
 });
 
-test("socket: run header required for POST /machines and /heartbeat; any run header is a heartbeat", async () => {
+test("socket: no run header needed; /heartbeat is a harmless no-op for older shims", async () => {
   await withSockets(async (k, sa) => {
     let r = await call(sa, "POST", "/heartbeat");
-    assert.equal(r.status, 400);
-    assert.match(r.body.error, /X-Hatchery-Run/);
-    r = await call(sa, "POST", "/machines", { body: { type: "cx22", reason: "x" } });
-    assert.equal(r.status, 400);
-    assert.equal(k.provider.created.length, 0);
-    r = await call(sa, "POST", "/heartbeat", { run: "bad run!" });
-    assert.equal(r.status, 400);
-
-    r = await call(sa, "POST", "/heartbeat", { run: "run-1" });
     assert.deepEqual([r.status, r.body], [200, { ok: true }]);
-    r = await call(sa, "GET", "/offers", { run: "run-2" });
+    r = await call(sa, "GET", "/offers", { run: "anything goes" });
     assert.equal(r.status, 200);
     assert.deepEqual(r.body.offers.map((o: { type: string }) => o.type), ["cx22", "ccx23", "cx43", "cx53", "cpx51", "ccx33"]);
     assert.equal(r.body.limits.maxCores, 16);
-    assert.deepEqual(k.ledger.state().runs.map((x) => x.id).sort(), ["run-1", "run-2"]);
+    r = await call(sa, "POST", "/machines", { body: { type: "cx22" } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(k.provider.created.length, 1);
   });
 });
 
@@ -91,7 +84,7 @@ test("socket: machine lifecycle, status codes and drone isolation", async () => 
     r = await call(sa, "GET", "/machines");
     assert.deepEqual(r.body.machines.map((m: { name: string }) => m.name), [name]);
     r = await call(sb, "GET", "/machines");
-    assert.deepEqual(r.body, { machines: [] });
+    assert.deepEqual(r.body, { machines: [], maxMachinesPerDrone: 3 });
 
     r = await call(sb, "DELETE", `/machines/${name}`);
     assert.equal(r.status, 404);
@@ -103,30 +96,31 @@ test("socket: machine lifecycle, status codes and drone isolation", async () => 
     assert.deepEqual(r.body, { exitCode: 0, stdout: "", stderr: "" });
     assert.equal(k.ssh.calls.at(-1)!.timeoutSec, 5);
 
-    // a second agent gets the same machine; a different one only through resize (checked against limits)
-    r = await call(sa, "POST", "/machines", { run: "run-2", body: { reason: "tests", agent: "tester" } });
+    // a second create is a second machine, with an optional name and purpose
+    r = await call(sa, "POST", "/machines", { body: { purpose: "tests", name: "tests" } });
     assert.equal(r.status, 200, r.text);
-    assert.equal(r.body.reused, true);
-    assert.equal(r.body.machine.name, name);
-    r = await call(sa, "POST", `/machines/${name}/exec`, { run: "run-2", body: { command: "npm test", workdir: "tester" } });
+    const second = r.body.machine.name;
+    assert.equal(second, "hc-orgalp-tests");
+    assert.equal(r.body.machine.purpose, "tests");
+    r = await call(sa, "POST", "/machines", { body: { name: "tests" } });
+    assert.equal(r.status, 409);
+    r = await call(sa, "POST", `/machines/${second}/exec`, { body: { command: "npm test", workdir: "tester" } });
     assert.equal(r.status, 200, r.text);
-    assert.match(k.ssh.calls.at(-1)!.command, /cd '\/work\/tester' \|\| exit 1\n.*\.hatchery-env.*\nprintf '%s\\n' 'tester' > \.hatchery-used.*\n.*hatchery-node env.*\nnpm test$/);
+    assert.match(k.ssh.calls.at(-1)!.command, /cd '\/work\/tester' \|\| exit 1\n.*\.hatchery-env.*\n.*hatchery-node env.*\nnpm test$/);
     r = await call(sa, "POST", `/machines/${name}/exec`, { body: { command: "x", workdir: "../etc" } });
     assert.equal(r.status, 400);
-    r = await call(sa, "POST", `/machines/${name}/resize`, { run: "run-1", body: { type: "ccx63", reason: "huge", override: true } });
+    r = await call(sa, "POST", "/machines", { body: { type: "ccx63" } });
     assert.equal(r.status, 403);
     assert.match(r.body.error, /maxCores/);
-    r = await call(sa, "POST", `/machines/${name}/resize`, { run: "run-1", body: { type: "zzz", reason: "x", override: true } });
-    assert.equal(r.status, 400);
-    r = await call(sa, "POST", "/machines", { run: "run-1", body: { reason: "x", force_new: true } });
-    assert.equal(r.status, 400);
-    assert.match(r.body.error, /call resize/);
+    r = await call(sa, "POST", `/machines/${name}/resize`, { body: { type: "cx53", reason: "x" } });
+    assert.equal(r.status, 410);
+    assert.match(r.body.error, /resize is gone: create a machine of the size you need/);
 
     r = await call(sa, "GET", "/host_status");
     assert.equal(r.status, 200);
-    assert.equal(r.body.liveMachines, 1);
-    assert.deepEqual(r.body.machines.map((m: { name: string }) => m.name), [name]);
-    assert.ok(r.body.machines[0].agents.includes("tester"));
+    assert.equal(r.body.liveMachines, 2);
+    assert.deepEqual(r.body.machines.map((m: { name: string }) => m.name), [name, second]);
+    await call(sa, "DELETE", `/machines/${second}`);
 
     r = await call(sa, "DELETE", `/machines/${name}`);
     assert.equal(r.status, 200);

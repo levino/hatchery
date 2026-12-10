@@ -229,7 +229,7 @@ CONNECT
 chmod +x /usr/local/bin/connect-claude
 
 # --- hatchery-compute MCP ---
-# Stdio MCP server for the drone's shared work machine, through the per-drone
+# Stdio MCP server that lets the drone rent and manage its own servers, through the per-drone
 # compute.sock (docs/compute.mdx), plus the skill that tells the agent when and
 # how. Registered with Claude Code in post-start, and only when the host has
 # compute enabled (i.e. the socket exists).

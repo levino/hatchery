@@ -1,5 +1,5 @@
 /**
- * Persistent compute state (machines, runs) as JSON at
+ * Persistent compute state (machines, provider limits) as JSON at
  * `<dir>/state.json`. Everything is synchronous so that a single process
  * never interleaves a read-modify-write; each call reads fresh from disk.
  * Writes are atomic (tmp file + fsync + rename), dir 0700, file 0600.
@@ -20,16 +20,14 @@ import {
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { RequestError } from "./types.ts";
-import type { ComputeState, MachineRecord, ProviderLimit, RunRecord } from "./types.ts";
+import type { ComputeState, MachineRecord, ProviderLimit } from "./types.ts";
 
 const DAY_MS = 24 * 3_600_000;
-/** Dead runs are kept this long after they went stale. */
-const RUN_RETENTION_MS = 7 * DAY_MS;
 /** Destroyed machines are kept this long (cost history, audit). */
 const MACHINE_RETENTION_MS = 30 * DAY_MS;
 
 function emptyState(): ComputeState {
-  return { version: 1, machines: [], runs: [] };
+  return { version: 1, machines: [] };
 }
 
 function isState(v: unknown): v is ComputeState {
@@ -81,11 +79,10 @@ export class Ledger {
       }
       return emptyState();
     }
-    // Older state files may still carry a `repos` field (removed code flow): ignored, dropped on the next save.
+    // Older state files may still carry `repos` or `runs` (removed): ignored, dropped on the next save.
     return {
       version: 1,
       machines: parsed.machines,
-      runs: parsed.runs ?? [],
       // Before per-cpuType limits there was a single providerLimit.
       ...(parsed.providerLimits
         ? { providerLimits: parsed.providerLimits }
@@ -206,41 +203,11 @@ export class Ledger {
     });
   }
 
-  /** Records that run `run` of drone `drone` is alive at `now`. */
-  heartbeat(run: string, drone: string, now: Date): void {
-    this.mutate((s) => {
-      const r = s.runs.find((x) => x.id === run);
-      if (r) {
-        r.drone = drone;
-        r.lastSeen = now.toISOString();
-      } else {
-        s.runs.push({ id: run, drone, lastSeen: now.toISOString() } satisfies RunRecord);
-      }
-    });
-  }
-
-  /** True if `run` sent a heartbeat within the last `staleSec` seconds. Unknown runs are dead. */
-  runAlive(run: string, staleSec: number, now: Date): boolean {
-    const r = this.state().runs.find((x) => x.id === run);
-    if (!r) return false;
-    return now.getTime() - Date.parse(r.lastSeen) <= staleSec * 1000;
-  }
-
-  /**
-   * Keeps the file small: drops runs dead for more than 7 days (unless a live
-   * machine still references them) and destroyed machines older than 30 days.
-   */
-  pruneRuns(staleSec: number, now: Date): void {
+  /** Keeps the file small: drops destroyed machines older than 30 days. */
+  prune(now: Date): void {
     const t = now.getTime();
     this.mutate((s) => {
-      const referenced = new Set(s.machines.filter((m) => !m.destroyedAt).map((m) => m.run));
-      s.runs = s.runs.filter(
-        (r) => referenced.has(r.id) || t - Date.parse(r.lastSeen) <= staleSec * 1000 + RUN_RETENTION_MS,
-      );
-      s.machines = s.machines.filter(
-        (m) => !m.destroyedAt || t - Date.parse(m.destroyedAt) <= MACHINE_RETENTION_MS,
-      );
+      s.machines = s.machines.filter((m) => !m.destroyedAt || t - Date.parse(m.destroyedAt) <= MACHINE_RETENTION_MS);
     });
   }
-
 }

@@ -48,6 +48,7 @@ See [README.md](README.md) for full architecture docs.
 | `src/creds/scope.ts` | Which repos a token request may cover (`npm test`) |
 | `src/creds/sessions.ts` | Per-SSH-session tokens for work machines (creds-forward.sock), revoked at session end |
 | `src/env/` | hatchery v2 environments: `env.ts` (CLI, container), `project.ts` (projekt.md, names) |
+| `src/compute/` | hatchery-compute ([docs/compute.mdx](docs/compute.mdx)): drones rent their own Hetzner servers over `compute.sock` (`service.ts` create/list/destroy/exec, `socket.ts`, `reaper.ts` cleanup of forgotten machines, `config.ts`/`policy.ts` hard limits only: machines per drone and total, daily budget, maxCores, maxHours). Drone side: `features/hatchery/hatchery-compute-mcp.mjs` + skill |
 | `src/compute/forward.ts` | Machine side of credential forwarding (helper, gh wrapper, sshd config) via cloud-init |
 | `src/compute/tailnet.ts` | Headscale API client, tagged pre-auth keys, join commands, `compute acl` |
 | `src/devices/` | `devices.ios` ([docs/devices.mdx](docs/devices.mdx)): opt-in per drone (`hatchery devices enable <drone> ios`, state `<socketDir>/<drone>.devices.json`), `devices.sock` per enabled drone (`socket.ts`: `POST /ios/cert`, `GET /ios/connect` = TCP pipe to the VM), the CA `<socketDir>/_devices/ios_ca` signing short-lived certificates (principal `sim`, key id = drone from the socket; `ios.ts`). No long-lived VM key in any drone |

@@ -59,8 +59,6 @@ export const msg = {
   workerRescued: "Genetic material preserved.",
   workerVanished: "Worker lost in the void. Ledger amended.",
   workerForeign: "Unknown organism purged.",
-  workerResized: "Worker evolved into a larger strain.",
-  workerRetiring: "Worker retires. It returns to the pool when its hour is spent.",
   rescuePruned: "Old genetic material dissolved.",
   reaperClean: "No stray workers. The swarm is in order.",
   reaperFailed: "Reaper stumbled. The swarm will try again.",

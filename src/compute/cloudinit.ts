@@ -2,8 +2,8 @@
  * cloud-init user-data for worker machines, plus the shell scripts the service
  * runs on them over SSH (load sample, rescue before delete).
  *
- * /work is a plain directory; every agent works in its own /work/<agent>, made
- * a git repo by `hatchery-workdir <agent>` (receive.denyCurrentBranch=updateInstead),
+ * /work is a plain directory. By convention (not enforced) an agent works in its
+ * own /work/<agent>, made a git repo by `hatchery-workdir <agent>` (receive.denyCurrentBranch=updateInstead),
  * so a plain `git push --no-verify <alias>:/work/<agent> HEAD:refs/heads/main` from the drone updates
  * the checkout there. An older machine may still have /work itself as a repo;
  * the rescue script handles both.
@@ -66,8 +66,6 @@ export function backgroundScript(command: string, logDir: string, log: string): 
 
 /** Per-folder environment written by hatchery-workdir, sourced by exec with `workdir`. */
 export const WORKDIR_ENV = ".hatchery-env";
-/** Touched (content: who) by hatchery-workdir and by exec with a workdir; the sampler reports its mtime. */
-export const WORKDIR_USED = ".hatchery-used";
 /** Folder -> port-range index, one `<name> <index>` line each (in /work). */
 export const PORTS_FILE = ".hatchery-ports";
 /** Port range of folder index i: PORT_BASE_START + PORT_RANGE_SIZE * i ... + PORT_RANGE_SIZE - 1. */
@@ -81,7 +79,7 @@ export const PORT_INDEX_MAX = Math.floor((65536 - PORT_BASE_START) / PORT_RANGE_
  * checked-out branch accepts pushes (updateInstead) and prints its path.
  * Idempotent: an existing folder/repo is kept, only the config is (re)set.
  *
- * Several orchestrators share one machine, so each folder also gets its own
+ * Several agents may work on one machine, so each folder also gets its own
  * port range and docker compose project, written to <name>/.hatchery-env:
  *   PORT_BASE / PORT_MAX   PORT_BASE_START + 100 * index ... + 99
  *   COMPOSE_PROJECT_NAME   the folder name, lowercased, "." -> "-"
@@ -125,9 +123,6 @@ export function workdirHelperScript(workDir: string = WORK_DIR): string {
     'if command -v git-lfs >/dev/null 2>&1; then git -C "$d" config filter.lfs.smudge "git-lfs smudge --skip -- %f"; git -C "$d" config filter.lfs.process "git-lfs filter-process --skip"; fi',
     `ex="$d/.git/info/exclude"; mkdir -p "$d/.git/info"; grep -qx '/${WORKDIR_ENV}' "$ex" 2>/dev/null || echo '/${WORKDIR_ENV}' >> "$ex"`,
     `grep -qx '/${BG_LOG_DIR}/' "$ex" 2>/dev/null || echo '/${BG_LOG_DIR}/' >> "$ex"`,
-    `grep -qx '/${WORKDIR_USED}' "$ex" 2>/dev/null || echo '/${WORKDIR_USED}' >> "$ex"`,
-    // Registers the folder's agent: the host's next sample shows it in list (agents, workDirUse).
-    `printf '%s\\n' "$n" > "$d/${WORKDIR_USED}"`,
     `cat > "$d/${WORKDIR_ENV}.tmp" <<EOF`,
     "# written by hatchery-workdir: this folder's share of the machine. Use only these ports,",
     "# and prefix docker container/network/volume names with \\$COMPOSE_PROJECT_NAME.",
@@ -255,10 +250,7 @@ export const SAMPLE_SCRIPT = [
   // PID 1 (containers). The sampler counts itself (parse: -1).
   "ps -eo pid=,ppid=,comm= | awk '{ c[$1] = $3; p[$1] = $2 } END { n = 0; for (i in p) if (c[i] !~ /^sshd/ && c[p[i]] ~ /^sshd/ && c[p[p[i]]] ~ /^sshd/) n++; print \"ssh\", n }'",
   "awk '$1==\"oom_kill\"{print \"oom\", $2}' /proc/vmstat 2>/dev/null",
-  // "work <folder> [<epoch of last use> <by>]" (WORKDIR_USED, written by hatchery-workdir and exec)
-  `[ -d ${WORK_DIR} ] && find ${WORK_DIR} -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\\n' 2>/dev/null | while IFS= read -r n; do ` +
-    `u="${WORK_DIR}/$n/${WORKDIR_USED}"; if [ -f "$u" ]; then printf 'work %s %s %s\\n' "$n" "$(stat -c %Y "$u")" "$(head -c 64 "$u" | tr -cd 'A-Za-z0-9._-')"; ` +
-    `else printf 'work %s\\n' "$n"; fi; done`,
+  `[ -d ${WORK_DIR} ] && find ${WORK_DIR} -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf 'work %f\\n' 2>/dev/null`,
   "exit 0",
 ].join("\n");
 

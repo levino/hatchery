@@ -44,8 +44,6 @@ function fakeAdmin() {
         defaultType: "cx43",
         idleMinutes: 20,
         hourEndMinutes: 8,
-        upgradeAfterMinutes: 45,
-        retiringMaxMinutes: 15,
       };
     },
     listAll: async (opts = {}) => {
@@ -180,7 +178,7 @@ test("management client: creds-service down gives a clear error", async () => {
 test("computeAdmin: wraps a real service; provider errors on delete become a redacted 502", async () => {
   const k = makeKit();
   try {
-    const m = (await k.svc.create("hatchery-org-alpha", "run-1", { type: "cx22", reason: "x" })).machine;
+    const m = (await k.svc.create("hatchery-org-alpha", { type: "cx22", reason: "x" })).machine;
     let reaped = 0;
     const admin = computeAdmin(k.svc, async (opts) => {
       reaped++;

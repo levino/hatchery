@@ -8,11 +8,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { chmodSync, mkdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { LimitError, RequestError } from "./types.ts";
-import { RUN_RE, type ComputeService } from "./service.ts";
+import type { ComputeService } from "./service.ts";
 import { msg } from "../zerg.ts";
 
 export const BODY_LIMIT = 64 * 1024;
-const RUN_HEADER = "x-hatchery-run";
 
 class HttpError extends Error {
   status: number;
@@ -58,12 +57,11 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(data);
 }
 
-type Handler = (ctx: { drone: string; run: string | null; body: () => Promise<any>; params: string[] }) => Promise<unknown> | unknown;
+type Handler = (ctx: { drone: string; body: () => Promise<any>; params: string[] }) => Promise<unknown> | unknown;
 
 interface Route {
   method: string;
   pattern: RegExp;
-  needsRun?: boolean;
   handler: Handler;
 }
 
@@ -82,33 +80,29 @@ export class ComputeSocketManager {
     const s = service;
     const name = (p: string) => decodeURIComponent(p);
     this.routes = [
-      { method: "POST", pattern: /^\/heartbeat$/, needsRun: true, handler: () => ({ ok: true }) },
+      // Shims before 1.18 send heartbeats; nothing depends on them any more.
+      { method: "POST", pattern: /^\/heartbeat$/, handler: () => ({ ok: true }) },
       { method: "GET", pattern: /^\/host_status$/, handler: ({ drone }) => s.hostStatus(drone) },
       { method: "GET", pattern: /^\/offers$/, handler: () => s.offers() },
-      {
-        method: "POST",
-        pattern: /^\/machines$/,
-        needsRun: true,
-        handler: async ({ drone, run, body }) => s.create(drone, run!, await body()),
-      },
+      { method: "POST", pattern: /^\/machines$/, handler: async ({ drone, body }) => s.create(drone, await body()) },
       { method: "GET", pattern: /^\/machines$/, handler: ({ drone }) => s.list(drone) },
       { method: "DELETE", pattern: /^\/machines\/([^/]+)$/, handler: ({ drone, params }) => s.destroy(drone, name(params[0]), "agent") },
       {
         method: "POST",
         pattern: /^\/machines\/([^/]+)\/exec$/,
-        handler: async ({ drone, run, params, body }) => {
+        handler: async ({ drone, params, body }) => {
           const b = await body();
-          return s.exec(drone, name(params[0]), b.command, b.timeout_sec, b.workdir, run, { background: b.background, log_name: b.log_name });
+          return s.exec(drone, name(params[0]), b.command, b.timeout_sec, b.workdir, { background: b.background, log_name: b.log_name });
         },
       },
       {
         method: "POST",
         pattern: /^\/machines\/([^/]+)\/resize$/,
-        handler: async ({ drone, run, params, body }) => {
-          const n = name(params[0]);
-          const r = run ?? s.deps.ledger.live().find((m) => m.drone === drone && m.name === n)?.run ?? "";
-          if (!r) throw new RequestError(`machine ${n} not found`, 404);
-          return s.resize(drone, r, n, await body());
+        handler: () => {
+          throw new RequestError(
+            "resize is gone: create a machine of the size you need, move your work, then destroy the old one.",
+            410,
+          );
         },
       },
     ];
@@ -129,17 +123,10 @@ export class ComputeSocketManager {
         res.setHeader("Allow", matches.map((r) => r.method).join(", "));
         throw new HttpError(405, `method ${method} not allowed on ${path}`);
       }
-      const rawRun = req.headers[RUN_HEADER];
-      const run = typeof rawRun === "string" && rawRun.trim() ? rawRun.trim() : null;
-      if (route.needsRun && !run) throw new HttpError(400, "X-Hatchery-Run header is required");
-      if (run) {
-        if (!RUN_RE.test(run)) throw new HttpError(400, "X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]");
-        this.service.heartbeat(run, drone);
-      }
       const params = path.match(route.pattern)!.slice(1);
       let bodyP: Promise<unknown> | null = null;
       const body = () => (bodyP ??= readBody(req));
-      const result = await route.handler({ drone, run, body, params });
+      const result = await route.handler({ drone, body, params });
       if (!bodyP) req.resume();
       send(res, 200, result);
     } catch (err) {

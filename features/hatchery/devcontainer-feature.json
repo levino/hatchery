@@ -1,8 +1,8 @@
 {
   "id": "hatchery",
-  "version": "1.17.0",
+  "version": "1.18.0",
   "name": "Hatchery Drone Setup",
-  "description": "SSH keys, Tailscale join, git/gh credential helpers, Claude auth (inference-only token or, per drone, /login), hatchery-compute MCP server + skill for the shared work machine (port forwards via ssh), `ssh ios-dev` to the macOS VM with short-lived certificates from devices.sock (devices.ios, opt-in per drone)",
+  "description": "SSH keys, Tailscale join, git/gh credential helpers, Claude auth (inference-only token or, per drone, /login), hatchery-compute MCP server + skill (the drone rents and manages its own servers, root over ssh; port forwards via ssh), `ssh ios-dev` to the macOS VM with short-lived certificates from devices.sock (devices.ios, opt-in per drone)",
   "installsAfter": [
     "ghcr.io/devcontainers/features/github-cli",
     "ghcr.io/devcontainers/features/node"

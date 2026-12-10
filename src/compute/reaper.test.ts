@@ -51,15 +51,13 @@ function loadKit(extra: { exec?: (c: ExecCall) => { stdout?: string; exitCode?: 
   return { k, load };
 }
 
-async function machine(k: ReturnType<typeof makeKit>, drone = A, run = "run-1") {
-  k.svc.heartbeat(run, drone);
-  return (await k.svc.create(drone, run, { type: "cx22", reason: "x" })).machine;
+async function machine(k: ReturnType<typeof makeKit>, drone = A) {
+  return (await k.svc.create(drone, { type: "cx22", reason: "x" })).machine;
 }
 
-/** Advance to T0 + `min` minutes, keep run-1 alive, reap. */
-async function reapAt(k: ReturnType<typeof makeKit>, min: number, opts: { heartbeat?: boolean; dryRun?: boolean } = {}) {
+/** Advance to T0 + `min` minutes, reap. */
+async function reapAt(k: ReturnType<typeof makeKit>, min: number, opts: { dryRun?: boolean } = {}) {
   k.clock.t = T0 + min * MIN;
-  if (opts.heartbeat !== false) k.svc.heartbeat("run-1", A);
   return reap(k.deps, { dryRun: opts.dryRun });
 }
 
@@ -116,7 +114,7 @@ test("reaper idle-hour-end: idleMinutes boundary; exec and busy samples count as
   try {
     const m = await machine(k);
     k.clock.t = T0 + 33 * MIN;
-    await k.svc.exec(A, m.name, "make", undefined, "lead", "run-1"); // lastBusyAt 10:33
+    await k.svc.exec(A, m.name, "make", undefined, "lead"); // lastBusyAt 10:33
     assert.deepEqual((await reapAt(k, 52)).actions, [], "idle 19 min");
     assert.deepEqual((await reapAt(k, 53)).actions.map((a) => a.rule), ["idle-hour-end"], "idle 20 min");
   } finally {
@@ -151,94 +149,60 @@ test("reaper idle-hour-end: never without a fresh sample (unreachable machine wa
   }
 });
 
-test("reaper orphaned: only at the end of the paid hour; any live run that used the machine keeps it", async () => {
+test("reaper orphaned: a machine whose drone no longer runs goes at the end of its paid hour, busy or not", async () => {
   const { k, load } = loadKit();
   try {
-    load.current = { load1: 7, load5: 7 }; // busy, so idle never applies
-    const m = await machine(k, A, "run-1");
-    k.svc.heartbeat("run-2", A);
-    await k.svc.exec(A, m.name, "true", undefined, "tester", "run-2");
-    // run-1 (the creator) is stale from 10:15 on; run-2 used the machine and is alive
-    k.clock.t = T0 + 52 * MIN;
-    k.svc.heartbeat("run-2", A);
-    assert.deepEqual((await reap(k.deps)).actions, []);
+    load.current = { load1: 7, load5: 7, ssh: 1 }; // busy, so idle never applies
+    await machine(k, "hatchery-org-beta");
+    assert.deepEqual((await reapAt(k, 30)).actions, [], "the drone runs");
+    k.running.splice(k.running.indexOf("hatchery-org-beta"), 1);
+    assert.deepEqual((await reapAt(k, 40)).actions, [], "drone gone, but early in the hour");
+    const r = await reapAt(k, 55);
+    assert.equal(r.actions[0].rule, "orphaned");
+    assert.match(r.actions[0].detail, /drone no longer runs; 5 min left in the paid hour/);
   } finally {
     k.cleanup();
   }
 
-  const { k: k1, load: l1 } = loadKit();
-  try {
-    l1.current = { load1: 7, load5: 7 };
-    await machine(k1, A, "run-1");
-    assert.deepEqual((await reapAt(k1, 30, { heartbeat: false })).actions, [], "stale run, but early in the hour");
-    const r = await reapAt(k1, 52, { heartbeat: false });
-    assert.equal(r.actions[0].rule, "orphaned");
-    assert.match(r.actions[0].detail, /heartbeat/);
-  } finally {
-    k1.cleanup();
-  }
-
+  // No session bookkeeping any more: a busy machine of a running drone stays, however its creator's session ended.
   const { k: k2, load: l2 } = loadKit();
   try {
-    l2.current = { load1: 7, load5: 7 };
-    await machine(k2, "hatchery-org-beta", "run-1");
-    k2.running.splice(k2.running.indexOf("hatchery-org-beta"), 1);
-    assert.deepEqual((await reapAt(k2, 30, { heartbeat: false })).actions, []);
-    const r = await reapAt(k2, 55, { heartbeat: false });
-    assert.equal(r.actions[0].rule, "orphaned");
-    assert.match(r.actions[0].detail, /drone no longer runs/);
+    l2.current = { load1: 0, load5: 0, ssh: 1 };
+    await machine(k2);
+    assert.deepEqual((await reapAt(k2, 55)).actions, []);
   } finally {
     k2.cleanup();
   }
 });
 
-test("reaper: a retiring machine goes as soon as it is idle (after a short grace), not at its hour end; rescued first", async () => {
+test("reaper: every machine of a drone is judged on its own (several machines, one forgotten)", async () => {
   const { k, load } = loadKit();
   try {
-    const old = await machine(k);
-    k.clock.t = T0 + 10 * MIN;
-    const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
-    load.current = { ...IDLE, ssh: 1 };
-    assert.deepEqual((await reapAt(k, 11)).actions, [], "an SSH session is still open");
+    const a = await machine(k);
+    const b = await machine(k);
+    const busyHost = a.ip;
+    k.ssh.calls.length = 0;
+    const sample = (host: string) => (host === busyHost ? { load1: 7, load5: 7 } : IDLE);
+    k.deps.ssh = {
+      ...k.deps.ssh,
+      sshExec: async (o) => (o.command === SAMPLE_SCRIPT ? { exitCode: 0, stdout: sampleOut(sample(o.host)), stderr: "", timedOut: false } : { exitCode: 0, stdout: "", stderr: "", timedOut: false }),
+    };
     load.current = IDLE;
-    assert.deepEqual((await reapAt(k, 12)).actions, [], "idle, but within the grace");
-    const r = await reapAt(k, 14);
-    assert.deepEqual(r.actions.map((a) => [a.name, a.rule, a.done]), [[old.name, "retired", true]]);
-    assert.match(r.actions[0].detail, /retiring for 4 min, no SSH session in the last sample/);
-    assert.ok(k.ssh.calls.some((c) => c.host === old.ip && c.command.includes("/var/lib/hatchery/rescue")), "rescue ran before the delete");
-    assert.equal(k.ledger.machine(fresh.name)!.destroyedAt, undefined, "the active machine waits for its hour end");
+    const r = await reapAt(k, 52);
+    assert.deepEqual(r.actions.map((x) => [x.name, x.rule]), [[b.name, "idle-hour-end"]]);
+    assert.equal(k.ledger.machine(a.name)!.destroyedAt, undefined);
   } finally {
     k.cleanup();
   }
 });
 
-test("reaper: a busy retiring machine is deleted after retiringMaxMinutes anyway; the active one is not", async () => {
-  const { k, load } = loadKit();
-  try {
-    const old = await machine(k);
-    k.clock.t = T0 + 10 * MIN;
-    const fresh = (await k.svc.resize(A, "run-1", old.name, { type: "cx22", reason: "y", override: true })).machine;
-    load.current = { load1: 9, load5: 9, ssh: 2 };
-    assert.deepEqual((await reapAt(k, 24)).actions, []);
-    const r = await reapAt(k, 25);
-    assert.deepEqual(r.actions.map((a) => [a.name, a.rule]), [[old.name, "retired"]]);
-    assert.match(r.actions[0].detail, /retiring for 15 min \(max 15\)/);
-    assert.equal(k.ledger.machine(fresh.name)!.destroyedAt, undefined);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("reaper sampling: history capped at 24, load at limit -> atLimitMinutes and upgradeSuggested", async () => {
+test("reaper sampling: history capped at 24; load, memory and /work folders shown in list", async () => {
   const { k, load } = loadKit();
   try {
     const m = await machine(k);
     load.current = { load1: 9, load5: 9, cores: 8, work: ["lead", "tester-1"] };
     for (let i = 1; i <= 9; i++) await reapAt(k, i * 5);
     let v = k.svc.list(A).machines[0];
-    assert.equal(v.atLimitMinutes, 45);
-    assert.equal(v.upgradeSuggested, true);
-    assert.match(v.upgradeReason!, /load5 >= 8 cores for 45 min/);
     assert.equal(v.load1, 9);
     assert.equal(v.memUsedPct, 75);
     assert.equal(v.loadAvg60m, 9);
@@ -248,8 +212,7 @@ test("reaper sampling: history capped at 24, load at limit -> atLimitMinutes and
     load.current = { load1: 2, load5: 7 };
     await reapAt(k, 50);
     v = k.svc.list(A).machines[0];
-    assert.equal(v.atLimitMinutes, 0);
-    assert.equal(v.upgradeSuggested, false);
+    assert.equal(v.load5, 7);
     for (let t = 54; t <= 110; t += 4) await reapAt(k, t);
     assert.equal(k.ledger.machine(m.name)!.samples!.length, 24);
   } finally {
@@ -263,7 +226,6 @@ test("reaper: never-ready machine is boot-timeout", async () => {
     const m = await machine(k);
     k.ledger.updateMachine(k.ledger.machine(m.name)!.id, { readyAt: undefined });
     k.clock.t = T0 + (2 + 61) * 1000;
-    k.svc.heartbeat("run-1", A);
     const probes: number[] = [];
     const r = await reap({ ...k.deps, ssh: { ...k.deps.ssh, waitReady: async (o) => (probes.push(o.timeoutSec), false) } });
     assert.equal(r.actions[0].rule, "boot-timeout");
@@ -281,13 +243,12 @@ test("reaper: a never-ready machine that is ready after all (probe cut short) is
     const id = k.ledger.machine(m.name)!.id;
     k.ledger.updateMachine(id, { readyAt: undefined });
     k.clock.t = T0 + (2 + 61) * 1000;
-    k.svc.heartbeat("run-1", A);
     const r = await reap(k.deps);
     assert.deepEqual(r.actions, []);
     const rec = k.ledger.machine(id)!;
     assert.equal(rec.destroyedAt, undefined);
     assert.ok(rec.readyAt);
-    assert.equal(k.svc.list(A).machines[0].active, true);
+    assert.equal(k.svc.list(A).machines[0].state, "ready");
     assert.ok(k.logs.some((l) => /ready after all; adopted/.test(l)));
   } finally {
     k.cleanup();
@@ -368,7 +329,6 @@ test("reaper: ledger record missing at the provider is marked vanished", async (
     let r = await reap(k.deps);
     assert.deepEqual(r.actions, [], "young records get a grace period");
     k.clock.t += 5 * MIN;
-    k.svc.heartbeat("run-1", A);
     r = await reap(k.deps);
     assert.equal(r.actions[0].rule, "vanished");
     assert.equal(k.ledger.machine(m.name)!.destroyReason, "vanished");
@@ -420,7 +380,6 @@ test("reaper: rescues only new work into per-folder bundles owned like the drone
 
     const m = await machine(k);
     k.clock.t = T0 + 112 * MIN; // expired
-    k.svc.heartbeat("run-1", A);
     const ts = stamp(new Date(k.clock.t));
     const { result: r, output } = await captureConsole(() => reap(k.deps));
     const a = r!.actions[0];
@@ -524,30 +483,6 @@ test("host_status: samples a machine whose last sample is older than 60 s; sampl
     k.clock.t += 2 * MIN;
     hs = await k.svc.hostStatus(A);
     assert.equal(hs.machines[0].sampleAgeSec, 120);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("hatchery-workdir registers its agent: the sample's last use per folder shows up in list (agents, workDirUse)", async () => {
-  const { k, load } = loadKit();
-  try {
-    await machine(k);
-    const used = Math.floor((T0 + 3 * MIN) / 1000);
-    load.current = { ...IDLE, work: [`lead ${used} lead`, `s-1a2b3c ${used + 60} s-1a2b3c`, "old"] };
-    await reapAt(k, 5);
-    const v = k.svc.list(A).machines[0];
-    assert.deepEqual(v.workDirs, ["lead", "s-1a2b3c", "old"]);
-    assert.deepEqual(v.workDirUse, [
-      { name: "s-1a2b3c", lastUsedAt: new Date((used + 60) * 1000).toISOString(), lastUsedBy: "s-1a2b3c" },
-      { name: "lead", lastUsedAt: new Date(used * 1000).toISOString(), lastUsedBy: "lead" },
-    ]);
-    assert.ok(v.agents.includes("s-1a2b3c") && v.agents.includes("lead"), v.agents.join(","));
-    // 20 min later without new use: no longer among the active agents, still in workDirUse
-    await reapAt(k, 25);
-    const w = k.svc.list(A).machines[0];
-    assert.ok(!w.agents.includes("s-1a2b3c"));
-    assert.equal(w.workDirUse.length, 2);
   } finally {
     k.cleanup();
   }

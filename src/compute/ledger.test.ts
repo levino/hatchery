@@ -30,7 +30,6 @@ function rec(o: Partial<MachineRecord> = {}): MachineRecord {
     provider: "hetzner",
     drone: "d1",
     agent: "a",
-    run: "run-1",
     type: "ccx23",
     cores: 4,
     eurPerHour: 0.5,
@@ -47,7 +46,7 @@ const mode = (p: string) => statSync(p).mode & 0o777;
 
 test("missing file yields empty state without creating anything", () => {
   withLedger((l, dir) => {
-    assert.deepEqual(l.state(), { version: 1, machines: [], runs: [] });
+    assert.deepEqual(l.state(), { version: 1, machines: [] });
     assert.deepEqual(l.live(), []);
     assert.throws(() => statSync(dir));
   });
@@ -62,7 +61,7 @@ test("addMachine persists with dir 0700 and file 0600, no tmp files left", () =>
     assert.deepEqual(readdirSync(dir), ["state.json"]);
     // a fresh instance sees the same data (state is loaded from disk each call)
     assert.deepEqual(new Ledger(dir).state().machines, [m]);
-    for (let i = 0; i < 5; i++) l.heartbeat(`r${i}`, "d1", new Date());
+    for (let i = 0; i < 5; i++) l.updateMachine(m.id, { ip: `10.0.0.${i}` });
     assert.deepEqual(readdirSync(dir), ["state.json"]);
   });
 });
@@ -113,40 +112,21 @@ test("live() and liveForDrone() exclude destroyed machines", () => {
   });
 });
 
-test("heartbeat and runAlive", () => {
-  withLedger((l) => {
-    const t0 = new Date("2026-12-08T10:00:00Z");
-    assert.equal(l.runAlive("r1", 900, t0), false);
-    l.heartbeat("r1", "d1", t0);
-    assert.equal(l.runAlive("r1", 900, new Date(t0.getTime() + 900_000)), true);
-    assert.equal(l.runAlive("r1", 900, new Date(t0.getTime() + 900_001)), false);
-    l.heartbeat("r1", "d1", new Date(t0.getTime() + 1_000_000));
-    assert.equal(l.runAlive("r1", 900, new Date(t0.getTime() + 1_500_000)), true);
-    assert.equal(l.state().runs.length, 1);
-  });
-});
-
-test("pruneRuns drops old dead runs and old destroyed machines only", () => {
+test("prune drops destroyed machines older than 30 days only", () => {
   withLedger((l) => {
     const now = new Date("2026-12-08T10:00:00Z");
     const day = 86_400_000;
     const iso = (ms: number) => new Date(now.getTime() - ms).toISOString();
-    l.heartbeat("fresh", "d1", new Date(now.getTime() - 60_000));
-    l.heartbeat("dead-recent", "d1", new Date(now.getTime() - 6 * day));
-    l.heartbeat("dead-old", "d1", new Date(now.getTime() - 8 * day));
-    l.heartbeat("dead-old-but-used", "d1", new Date(now.getTime() - 8 * day));
-    const liveM = rec({ run: "dead-old-but-used" });
+    const liveM = rec({ createdAt: iso(40 * day) });
     const recentGone = rec({ destroyedAt: iso(29 * day) });
     const oldGone = rec({ destroyedAt: iso(31 * day) });
     [liveM, recentGone, oldGone].forEach((m) => l.addMachine(m));
-
-    l.pruneRuns(900, now);
-    assert.deepEqual(l.state().runs.map((r) => r.id).sort(), ["dead-old-but-used", "dead-recent", "fresh"]);
+    l.prune(now);
     assert.deepEqual(l.state().machines.map((m) => m.id).sort(), [liveM.id, recentGone.id].sort());
   });
 });
 
-test("old state files with a repos field still load; the field is dropped on the next save", () => {
+test("old state files with repos/runs fields still load; the fields are dropped on the next save", () => {
   withLedger((l, dir) => {
     mkdirSync(dir, { recursive: true });
     const old = rec({ id: "1", name: "hc-old" }) as unknown as Record<string, unknown>;
@@ -154,14 +134,17 @@ test("old state files with a repos field still load; the field is dropped on the
     old.branch = "main";
     writeFileSync(
       join(dir, "state.json"),
-      JSON.stringify({ version: 1, machines: [old], runs: [], repos: { "x-work": { drone: "d", createdAt: "t", remote: "r" } } }),
+      JSON.stringify({ version: 1, machines: [old], runs: [{ id: "r", drone: "d", lastSeen: "t" }], repos: { "x-work": { drone: "d", createdAt: "t", remote: "r" } } }),
     );
     const s = l.state();
     assert.equal(s.machines.length, 1);
     assert.equal("repos" in s, false);
+    assert.equal("runs" in s, false);
     assert.ok(!readdirSync(dir).some((f) => f.includes("corrupt")));
     l.addMachine(rec({ id: "2", name: "hc-new" }));
-    assert.equal("repos" in JSON.parse(readFileSync(join(dir, "state.json"), "utf8")), false);
+    const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
+    assert.equal("repos" in saved, false);
+    assert.equal("runs" in saved, false);
     assert.equal(l.state().machines.length, 2);
   });
 });
@@ -204,11 +187,11 @@ test("valid JSON with the wrong shape counts as corrupt", () => {
   });
 });
 
-test("missing runs field is filled in", () => {
+test("a minimal state file loads as is", () => {
   withLedger((l, dir) => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "state.json"), JSON.stringify({ version: 1, machines: [] }));
-    assert.deepEqual(l.state(), { version: 1, machines: [], runs: [] });
+    assert.deepEqual(l.state(), { version: 1, machines: [] });
   });
 });
 

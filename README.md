@@ -154,7 +154,7 @@ The worktree lives alongside the main clone on the host filesystem, surviving co
 
 Instead of one devcontainer drone per repo, a project gets an **environment**: a small container
 from one uniform image (`images/env`), started in seconds, where Claude Code runs. Installs,
-builds and tests happen on the project's **work machine** (hatchery-compute), and git on that
+builds and tests happen on **work machines** the agents rent themselves (hatchery-compute), and git on a
 machine gets GitHub tokens only through the SSH session from the environment (forwarded
 credential socket, revoked when the session ends). Work machines join the tailnet with an
 ephemeral, single-use key tagged `tag:hc-<project>`. Design and status: [docs/hatchery-v2.mdx](docs/hatchery-v2.mdx).

@@ -44,7 +44,6 @@ function machine(o: Partial<MachineRecord> & { createdAt: string; expiresAt: str
     provider: "hetzner",
     drone: "hatchery-levino-hatchery",
     agent: "a",
-    run: "r",
     type: "ccx23",
     cores: 4,
     eurPerHour: 1,

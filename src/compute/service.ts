@@ -1,10 +1,13 @@
 /**
  * ComputeService: the operations behind compute.sock (see docs/compute.mdx).
  *
- * Every drone-facing method takes the calling drone's name as its first
- * argument and only ever sees that drone's machines; anything else is a 404
- * that echoes only the name the caller sent. All provider errors pass through
- * redact() before they reach a response or a log line.
+ * A drone manages its own machines: create (always a new one), list, destroy,
+ * exec. The service decides nothing for it; it only enforces the hard limits
+ * (policy.ts) and finds capacity (place()). Every drone-facing method takes the
+ * calling drone's name as its first argument and only ever sees that drone's
+ * machines; anything else is a 404 that echoes only the name the caller sent.
+ * All provider errors pass through redact() before they reach a response or a
+ * log line.
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync, statfsSync } from "node:fs";
@@ -12,7 +15,7 @@ import { cpus, freemem, loadavg } from "node:os";
 import { join } from "node:path";
 import type * as SshModule from "./ssh.ts";
 import type { MachineTailnet } from "./tailnet.ts";
-import { backgroundScript, BG_LOG_DIR, BG_LOG_DIR_ROOT, workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE, WORKDIR_USED } from "./cloudinit.ts";
+import { backgroundScript, BG_LOG_DIR, BG_LOG_DIR_ROOT, workerUserData, WORK_DIR, WORKDIR_ENV, WORKDIR_HELPER, WORKDIR_RE } from "./cloudinit.ts";
 import { NODE_ENV_SNIPPET } from "./toolchain.ts";
 import { classifyCreateError, labelValue } from "./hetzner.ts";
 import type { Ledger } from "./ledger.ts";
@@ -53,28 +56,15 @@ export interface ComputeDeps {
 export interface CreateRequest {
   /** Default cfg.defaultType. */
   type?: string;
-  reason: string;
+  /** Short label for the machine name: hc-<drone>-<name>. Default: 8 random chars. */
+  name?: string;
+  /** What the machine is for (free text, optional): shown in list and the host log. */
+  purpose?: string;
+  /** Older shims send the purpose as `reason`. */
+  reason?: string;
   max_hours?: number;
+  /** Who created it (the MCP shim sends its session's agent name). */
   agent?: string;
-}
-
-/** What replace() (resize) works with; never sent by a client to create. */
-interface ReplaceRequest extends CreateRequest {
-  /**
-   * The work machine the caller last saw. If that one was already replaced,
-   * the replacement is returned (`reused: true`) instead of a third machine.
-   */
-  from?: string;
-  /** Without upgradeSuggested: the caller insists (with a reason); logged as createdBecause. */
-  override?: boolean;
-}
-
-export interface ResizeRequest {
-  /** Default: the current machine's type (a fresh machine of the same size, for a broken one). */
-  type?: string;
-  reason: string;
-  agent?: string;
-  override?: boolean;
 }
 
 export interface Machine extends MachineStatus {
@@ -82,6 +72,7 @@ export interface Machine extends MachineStatus {
   type: string;
   cores: number;
   ramGb: number;
+  eurPerHour: number;
   ip: string;
   sshUser: "root";
   privateKey: string;
@@ -90,31 +81,24 @@ export interface Machine extends MachineStatus {
   sshCommand: string;
   dockerHost: string;
   agent: string;
-  reason: string;
+  purpose: string;
   createdAt: string;
   expiresAt: string;
   ready: boolean;
-  costEur: number;
-  /** Tailnet hostname (FQDN if compute.tailnet.domain is set): previews at http://<tailnetHost>:<port>. */
-  tailnetHost?: string;
-  /** This is the drone's current work machine (the one create hands out). */
-  active: boolean;
-  /** "booting" (created, readiness probe still running: create waits for it), "ready" or "retiring". */
+  /** "booting" (created, readiness probe still running) or "ready". */
   state: MachineState;
   /** state "booting": seconds since it was created. */
   bootingSec?: number;
+  costEur: number;
+  /** Tailnet hostname (FQDN if compute.tailnet.domain is set): previews at http://<tailnetHost>:<port>. */
+  tailnetHost?: string;
   /** Provider location it runs in. */
   location: string;
   /** Set when capacity fallback placed it elsewhere / as another type than asked. */
   placementNote?: string;
-  /** Why it was created (see MachineRecord.createdBecause). */
-  createdBecause?: string;
-  /** Retiring machines: where to move (handover). */
-  notice?: string;
-  replacedBy?: string;
 }
 
-export type MachineState = "booting" | "ready" | "retiring";
+export type MachineState = "booting" | "ready";
 
 export interface ExecResponse {
   exitCode: number;
@@ -125,9 +109,6 @@ export interface ExecResponse {
   pid?: number;
   log?: string;
   hint?: string;
-  /** On a retiring machine: where to move. */
-  notice?: string;
-  replacedBy?: string;
 }
 
 export interface AdminRow {
@@ -141,7 +122,6 @@ export interface AdminRow {
   costEur: number;
   ready: boolean;
   location?: string;
-  retiring?: boolean;
   idleMinutes?: number;
   load5?: number | null;
   /** "live" | "destroyed" | "foreign" (at the provider, not in the ledger) | "missing" (in the ledger, not at the provider) */
@@ -154,11 +134,8 @@ const OFFER_CACHE_MS = 10 * 60_000;
 const EXEC_DEFAULT_SEC = 600;
 const EXEC_MAX_SEC = 3600;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-export const RUN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-/** Users (runs) of a machine are forgotten after this long. */
-const USER_RETENTION_MS = 24 * 3_600_000;
-/** A resize without `from`: a work machine younger than this counts as "created after the caller looked". */
-export const RECENT_REPLACEMENT_MS = 10 * 60_000;
+/** The caller's label in a machine name (hc-<drone>-<label>). */
+const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,18}[a-z0-9])?$/;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const round1 = (n: number) => Math.round(n * 10) / 10;
@@ -255,43 +232,19 @@ export async function destroyRecord(deps: ComputeDeps, rec: MachineRecord, reaso
   return round2(costSoFar(updated, now));
 }
 
-/** "booting" until the readiness probe succeeded; then "ready", or "retiring" once replaced. */
 export function machineState(rec: MachineRecord): MachineState {
-  if (rec.retiring) return "retiring";
   return rec.readyAt ? "ready" : "booting";
 }
 
-/**
- * The readiness probe succeeded: record it, and keep the one-work-machine rule.
- * Normally every other machine of the drone retires. But if a NEWER machine is
- * already the drone's ready work machine (this one's probe was interrupted,
- * e.g. by a service restart, and someone created another meanwhile), this one
- * retires instead. Used by the service's boot wait and the reaper's adoption.
- */
+/** The readiness probe succeeded: record it. Used by the service's boot wait and the reaper's adoption. */
 export function markReady(deps: ComputeDeps, rec: MachineRecord): MachineRecord {
   const now = (deps.now ?? (() => new Date()))();
-  const log = deps.log ?? ((l: string) => console.log(l));
   const cur = deps.ledger.machine(rec.id);
   if (!cur || cur.destroyedAt || cur.id !== rec.id) throw new RequestError(`machine ${rec.name} was deleted while it booted`, 410);
   if (cur.readyAt) return cur;
   const readyAt = now.toISOString();
-  const newer = deps.ledger
-    .liveForDrone(cur.drone)
-    .some((m) => m.id !== cur.id && m.readyAt && !m.retiring && Date.parse(m.createdAt) > Date.parse(cur.createdAt));
-  const r = deps.ledger.updateMachine(cur.id, {
-    readyAt,
-    lastBusyAt: readyAt,
-    ...(newer && !cur.retiring ? { retiring: true, retiredAt: readyAt } : {}),
-  });
-  log(`${msg.workerReady} [${r.drone}] ${r.name} ${r.ip}${newer ? " (a newer machine is the work machine already: retiring)" : ""}`);
-  if (r.retiring) return r;
-  // One work machine per drone: every other one retires (no longer handed
-  // out; the reaper deletes it once idle at the end of its paid hour).
-  for (const other of deps.ledger.liveForDrone(r.drone)) {
-    if (other.id === r.id || other.retiring) continue;
-    deps.ledger.updateMachine(other.id, { retiring: true, retiredAt: readyAt });
-    log(`${msg.workerRetiring} [${r.drone}] ${other.name} (replaced by ${r.name})`);
-  }
+  const r = deps.ledger.updateMachine(cur.id, { readyAt, lastBusyAt: readyAt });
+  (deps.log ?? ((l: string) => console.log(l)))(`${msg.workerReady} [${r.drone}] ${r.name} ${r.ip}`);
   return r;
 }
 
@@ -309,8 +262,6 @@ export class ComputeService {
   private readonly mutex = new Mutex();
   /** Machines between the budget check and their ledger record. */
   private readonly pending = new Map<string, MachineRecord>();
-  /** Per drone: the create that will become its work machine, so parallel creates share it. */
-  private readonly inflight = new Map<string, Promise<MachineRecord>>();
   /**
    * Per machine id: its readiness probe. Runs in the background, independent
    * of the HTTP request that created the machine — if that request dies, the
@@ -327,17 +278,7 @@ export class ComputeService {
     this.redact = makeRedactor(deps.cfg);
   }
 
-  // --- heartbeat / status ---------------------------------------------------
-
-  heartbeat(run: string, drone: string): { ok: true } {
-    if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
-    const existing = this.deps.ledger.state().runs.find((r) => r.id === run);
-    if (existing && existing.drone !== drone) {
-      throw new RequestError("this run id is already in use; generate a new X-Hatchery-Run", 409);
-    }
-    this.deps.ledger.heartbeat(run, drone, this.now());
-    return { ok: true };
-  }
+  // --- status ---------------------------------------------------------------
 
   async hostStatus(drone: string) {
     // Fresh numbers for the caller: sample this drone's ready machines whose last
@@ -371,14 +312,15 @@ export class ComputeService {
       memFreeGb: round1(freemem() / 1e9),
       runningDrones,
       liveMachines: this.deps.ledger.live().length,
+      maxMachinesPerDrone: this.cfg.limits.maxMachinesPerDrone,
       // This drone's machines with load, billing and idle state (no keys).
       machines: this.sorted(this.deps.ledger.liveForDrone(drone)).map((r) => ({
         name: r.name,
         type: r.type,
         ready: !!r.readyAt,
         state: machineState(r),
+        eurPerHour: r.eurPerHour,
         ...this.statusOf(r),
-        ...this.roleOf(r),
       })),
       spentTodayEur: b.spentTodayEur,
       budgetLeftEur: b.budgetLeftEur,
@@ -475,13 +417,12 @@ export class ComputeService {
   }
 
   private statusOf(rec: MachineRecord): MachineStatus {
-    const offered = this.offerCache ? filterOffers(this.offerCache.offers, this.cfg.limits) : undefined;
-    return machineStatus(rec, this.cfg, this.now(), offered);
+    return machineStatus(rec, this.now());
   }
 
-  /** The drone's work machine first, retiring ones after it, each group oldest first. */
+  /** Oldest first. */
   private sorted(recs: MachineRecord[]): MachineRecord[] {
-    return [...recs].sort((a, b) => Number(!!a.retiring) - Number(!!b.retiring) || Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    return [...recs].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   }
 
   private view(rec: MachineRecord): Machine {
@@ -494,6 +435,7 @@ export class ComputeService {
       name: rec.name,
       type: rec.type,
       ramGb: rec.ramGb ?? 0,
+      eurPerHour: rec.eurPerHour,
       ip: rec.ip,
       sshUser: "root",
       privateKey,
@@ -503,50 +445,17 @@ export class ComputeService {
         : "",
       dockerHost: rec.ip ? this.deps.ssh.dockerHostUrl(rec.ip) : "",
       agent: rec.agent,
-      reason: rec.reason,
+      purpose: rec.reason,
       createdAt: rec.createdAt,
       expiresAt: rec.expiresAt,
       ready: !!rec.readyAt,
       state: machineState(rec),
-      ...(!rec.readyAt && !rec.retiring
-        ? { bootingSec: Math.max(0, Math.round((this.now().getTime() - Date.parse(rec.createdAt)) / 1000)) }
-        : {}),
+      ...(!rec.readyAt ? { bootingSec: Math.max(0, Math.round((this.now().getTime() - Date.parse(rec.createdAt)) / 1000)) } : {}),
       location: rec.location ?? this.cfg.location,
       ...(rec.placementNote ? { placementNote: rec.placementNote } : {}),
       costEur: round2(costSoFar(rec, this.now())),
       ...(rec.tailnetHost ? { tailnetHost: this.tailnetName(rec.tailnetHost) } : {}),
       ...this.statusOf(rec),
-      ...this.roleOf(rec),
-    };
-  }
-
-  /** active / createdBecause / handover notice of a machine. */
-  private roleOf(rec: MachineRecord): { active: boolean; createdBecause?: string; notice?: string; replacedBy?: string } {
-    const cur = this.workMachine(rec.drone);
-    return {
-      active: !!cur && cur.id === rec.id,
-      ...(rec.createdBecause ? { createdBecause: rec.createdBecause } : {}),
-      ...(rec.retiring ? this.handover(rec.drone) : {}),
-    };
-  }
-
-  /** What an agent on a retiring machine must do: move to the drone's current work machine. */
-  handover(drone: string): { notice: string; replacedBy?: string } {
-    const cur = this.workMachine(drone);
-    if (!cur) {
-      return {
-        notice:
-          "This machine is retiring and the drone has no active work machine yet (a replacement may still be booting). " +
-          "Call list again in a minute, then move your work to the new machine.",
-      };
-    }
-    return {
-      replacedBy: cur.name,
-      notice:
-        `This machine is retiring; the drone's machine is now ${cur.name} (${cur.type}). Push your branch to it: ` +
-        `\`ssh ${cur.name} hatchery-workdir <agent>\` once, then \`git push --no-verify ${cur.name}:/work/<agent> HEAD:refs/heads/main\`, and continue there. ` +
-        `Port forwards to this machine stop; start them again on ${cur.name}. Fetch anything you still need from here soon: ` +
-        `it is deleted once idle at the end of its paid hour.`,
     };
   }
 
@@ -555,99 +464,30 @@ export class ComputeService {
     return d ? `${host}.${d}` : host;
   }
 
-  list(drone: string): { machines: Machine[] } {
-    return { machines: this.sorted(this.deps.ledger.liveForDrone(drone)).map((r) => this.view(r)) };
+  list(drone: string): { machines: Machine[]; maxMachinesPerDrone: number } {
+    return {
+      machines: this.sorted(this.deps.ledger.liveForDrone(drone)).map((r) => this.view(r)),
+      maxMachinesPerDrone: this.cfg.limits.maxMachinesPerDrone,
+    };
   }
 
-  /** The drone's current work machine: live, ready, not retiring (newest if several). */
-  private workMachine(drone: string): MachineRecord | undefined {
-    return this.deps.ledger
-      .liveForDrone(drone)
-      .filter((m) => m.readyAt && m.ip && !m.retiring)
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-  }
-
-  /** Records that `run` (agent) uses the machine now: counts as busy, shows up in `agents`. */
-  private use(id: string, run: string | null, agent?: string): void {
-    const now = this.now();
+  /** The machine is in use now (create, exec): counts as busy for the idle rule. */
+  private use(id: string): void {
     try {
-      this.deps.ledger.modifyMachine(id, (m) => {
-        m.lastBusyAt = now.toISOString();
-        if (!run) return;
-        const cutoff = now.getTime() - USER_RETENTION_MS;
-        const users = (m.users ?? []).filter((u) => u.run !== run && Date.parse(u.at) >= cutoff);
-        const prev = m.users?.find((u) => u.run === run);
-        users.push({ run, agent: agent || prev?.agent || `run-${run.slice(0, 8)}`, at: now.toISOString() });
-        m.users = users;
-      });
+      this.deps.ledger.updateMachine(id, { lastBusyAt: this.now().toISOString() });
     } catch (err) {
       if (!(err instanceof RequestError && err.status === 404)) throw err;
     }
   }
 
   /**
-   * The drone's work machine: an existing one is handed out (`reused: true`)
-   * instead of creating one; parallel creates of one drone wait for the same
-   * machine. There is no way to get a second one here: a different machine
-   * only comes from resize (see replace()).
+   * A new machine for the drone, every time: the drone decides how many it needs
+   * (up to maxMachinesPerDrone) and what they are for. Blocks until it is ready.
    */
-  async create(drone: string, run: string, req: CreateRequest): Promise<{ machine: Machine; reused: boolean; note?: string }> {
-    if (!RUN_RE.test(run)) throw new RequestError("X-Hatchery-Run must be 1-128 chars [A-Za-z0-9._-]", 400);
+  async create(drone: string, req: CreateRequest): Promise<{ machine: Machine; note?: string }> {
     if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
-    const legacy = req as { force_new?: unknown; override?: unknown; from?: unknown };
-    if (legacy.force_new !== undefined || legacy.override !== undefined || legacy.from !== undefined) {
-      throw new RequestError(
-        "force_new/override/from are gone: a drone has ONE shared work machine. To get a different one (bigger, or a fresh " +
-          "one of the same size because this one is broken), call resize.",
-        400,
-      );
-    }
-    const agent = typeof req.agent === "string" ? req.agent : undefined;
-    let existing = this.workMachine(drone);
-    let waited = false;
-    if (!existing) {
-      // A machine being created or still booting (even one whose create request
-      // died) becomes the work machine: wait for it instead of creating another.
-      const pending = this.pendingFor(drone);
-      if (pending) {
-        waited = true;
-        await pending.catch(() => undefined);
-        existing = this.workMachine(drone);
-      }
-    }
-    if (existing) {
-      this.use(existing.id, run, agent);
-      const fresh = this.deps.ledger.machine(existing.id) ?? existing;
-      const wanted = req.type === undefined ? undefined : String(req.type);
-      const note =
-        (waited ? `It was still booting; waited until it was ready. ` : "") +
-        `This is the drone's shared work machine; use your own folder /work/<agent> on it. ` +
-        (wanted && wanted !== fresh.type
-          ? `You asked for ${wanted}, it is ${fresh.type}: call resize only if list shows upgradeSuggested and the work is CPU/RAM-bound.`
-          : "");
-      return { machine: this.view(fresh), reused: true, note: note.trim() };
-    }
-    const first = !this.deps.ledger.state().machines.some((m) => m.drone === drone && !m.destroyedAt);
-    const p = this.createRecord(drone, run, req, first ? "first work machine of the drone" : "no active work machine");
-    this.track(drone, p);
-    const rec = await p;
-    return { machine: this.view(rec), reused: false, ...(rec.placementNote ? { note: rec.placementNote } : {}) };
-  }
-
-  /**
-   * What a create of this drone should wait for instead of creating: a create
-   * in flight, else the newest booting machine (not ready, not retiring). A
-   * booting machine without a probe (the service restarted mid-boot) gets one.
-   */
-  private pendingFor(drone: string): Promise<MachineRecord> | undefined {
-    const p = this.inflight.get(drone);
-    if (p) return p;
-    const rec = this.deps.ledger
-      .liveForDrone(drone)
-      .filter((m) => !m.readyAt && !m.retiring)
-      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-    if (!rec) return undefined;
-    return this.booting.get(rec.id) ?? this.resume(rec);
+    const rec = await this.createRecord(drone, req);
+    return { machine: this.view(rec), ...(rec.placementNote ? { note: rec.placementNote } : {}) };
   }
 
   /**
@@ -659,7 +499,7 @@ export class ComputeService {
   resumeBooting(): number {
     let n = 0;
     for (const rec of this.deps.ledger.live()) {
-      if (rec.readyAt || rec.retiring || this.booting.has(rec.id)) continue;
+      if (rec.readyAt || this.booting.has(rec.id)) continue;
       this.log(`[compute] ${rec.name} [${rec.drone}] was still booting: probing it again`);
       this.resume(rec).catch(() => {});
       n++;
@@ -673,113 +513,22 @@ export class ComputeService {
     return this.boot(rec, deadline, { deleteOnFail: false });
   }
 
-  /** Registers the create that will become the drone's work machine, so others wait for it. */
-  private track(drone: string, p: Promise<MachineRecord>): void {
-    this.inflight.set(drone, p);
-    p.catch(() => {}).finally(() => {
-      if (this.inflight.get(drone) === p) this.inflight.delete(drone);
-    });
-  }
-
-  /**
-   * Replaces the drone's work machine (resize). One machine per drone is the
-   * rule, so inside the service mutex:
-   *
-   *  - a replacement already being created for this drone is awaited and
-   *    returned (`reused: true`): two agents resizing at once get one machine;
-   *  - `from` (the machine the caller last saw) is no longer the work machine:
-   *    the current one is returned — someone else already replaced it;
-   *  - without `from`, a work machine younger than RECENT_REPLACEMENT_MS is
-   *    returned for the same reason;
-   *  - a replacement of the same type (the machine is broken: disk full,
-   *    unreachable) needs only the reason;
-   *  - otherwise a new machine is created only if the current one shows
-   *    upgradeSuggested or the caller passes `override: true` (+ reason);
-   *    else 403. The ground is stored as createdBecause.
-   */
-  private async replace(
-    drone: string,
-    run: string,
-    req: ReplaceRequest,
-    what: string,
-  ): Promise<{ rec: MachineRecord; reused: boolean; note?: string }> {
-    if (typeof req.reason !== "string" || !req.reason.trim()) {
-      throw new RequestError(`${what} needs a reason: why one shared machine is not enough (it affects every agent of this drone)`, 400);
-    }
-    if (req.override !== undefined && typeof req.override !== "boolean") throw new RequestError("override must be a boolean", 400);
-    if (req.from !== undefined && (typeof req.from !== "string" || !req.from)) throw new RequestError("from must be a machine name", 400);
-    const agent = typeof req.agent === "string" ? req.agent : undefined;
-    type Decision = { wait: Promise<MachineRecord>; why: string } | { reuse: MachineRecord; why: string } | { created: Promise<MachineRecord> };
-    const d = await this.mutex.run((): Decision => {
-      const pending = this.pendingFor(drone);
-      if (pending) return { wait: pending, why: "another agent of this drone is already creating its new work machine (it is booting)" };
-      const cur = this.workMachine(drone);
-      let because: string;
-      if (cur) {
-        const ageMin = Math.max(0, Math.round((this.now().getTime() - Date.parse(cur.createdAt)) / 60_000));
-        if (req.from !== undefined && req.from !== cur.name) {
-          return { reuse: cur, why: `${req.from} was already replaced: ${cur.name} (${cur.type}) is the drone's work machine since ${ageMin} min` };
-        }
-        if (req.from === undefined && this.now().getTime() - Date.parse(cur.createdAt) < RECENT_REPLACEMENT_MS) {
-          return { reuse: cur, why: `the drone's work machine ${cur.name} (${cur.type}) was created only ${ageMin} min ago` };
-        }
-        const st = this.statusOf(cur);
-        if (req.type === cur.type) because = `replacement of ${cur.name} (same type ${cur.type}): ${req.reason!.trim()}`;
-        else if (st.upgradeSuggested) because = `upgradeSuggested on ${cur.name}: ${st.upgradeReason}`;
-        else if (req.override === true) because = `override: ${req.reason!.trim()}`;
-        else {
-          throw new LimitError(
-            `${what} refused: ${cur.name} (${cur.type}) is the drone's shared work machine and does not show upgradeSuggested ` +
-              `(load5 ${st.load5 ?? "not sampled yet"} on ${st.cores} cores, atLimitMinutes ${st.atLimitMinutes}, ` +
-              `memUsedPct ${st.memUsedPct ?? "?"}, oomKills60m ${st.oomKills60m}). One machine per drone is the rule: share it, ` +
-              `each agent in its own /work/<agent>. A new machine retires this one for every agent of the drone, so it needs ` +
-              `upgradeSuggested, or override: true with a reason your lead or the user agreed to. (A broken machine — disk ` +
-              `full, unreachable — is replaced by a resize to its own type ${cur.type}, with the reason.)`,
-          );
-        }
-      } else {
-        because = "no active work machine";
-      }
-      const { from: _from, override: _override, ...createReq } = req;
-      const p = this.createRecord(drone, run, createReq, because);
-      this.track(drone, p);
-      return { created: p };
-    });
-    if ("created" in d) return { rec: await d.created, reused: false };
-    let rec: MachineRecord;
-    if ("wait" in d) {
-      try {
-        rec = await d.wait;
-      } catch (err) {
-        const status = err instanceof RequestError ? err.status : 502;
-        throw new RequestError(`${d.why}, but that failed: ${this.redact(errText(err))}. Call list and decide again.`, status);
-      }
-    } else rec = d.reuse;
-    this.use(rec.id, run, agent);
-    rec = this.deps.ledger.machine(rec.id) ?? rec;
-    const wanted = req.type === undefined ? "" : ` You asked for ${req.type}; it is ${rec.type}.`;
-    return {
-      rec,
-      reused: true,
-      note:
-        `Not created: ${d.why}. Use ${rec.name}, it is the drone's shared work machine now (your own /work/<agent> on it).${wanted} ` +
-        `If it really is not enough, check list (load, agents) and call again with from: "${rec.name}" and a reason.`,
-    };
-  }
-
-  private async createRecord(drone: string, run: string, req: CreateRequest, createdBecause: string): Promise<MachineRecord> {
+  private async createRecord(drone: string, req: CreateRequest): Promise<MachineRecord> {
     if (req.type !== undefined && (typeof req.type !== "string" || !req.type)) {
       throw new RequestError("type must be a machine type from GET /offers", 400);
     }
     const type = req.type ?? this.cfg.defaultType;
-    if (typeof req.reason !== "string" || !req.reason.trim()) {
-      throw new RequestError("reason is required: say what the machine is for", 400);
-    }
-    if (req.reason.length > 500) throw new RequestError("reason is too long (max 500 chars)", 400);
+    const purposeRaw = req.purpose ?? req.reason ?? "";
+    if (typeof purposeRaw !== "string") throw new RequestError("purpose must be a string", 400);
+    const purpose = purposeRaw.trim();
+    if (purpose.length > 500) throw new RequestError("purpose is too long (max 500 chars)", 400);
     const agent = req.agent === undefined ? "agent" : req.agent;
     if (typeof agent !== "string" || agent.length > 64) throw new RequestError("agent must be a string of at most 64 chars", 400);
     if (req.max_hours !== undefined && typeof req.max_hours !== "number") {
       throw new RequestError("max_hours must be a number", 400);
+    }
+    if (req.name !== undefined && (typeof req.name !== "string" || !LABEL_RE.test(req.name))) {
+      throw new RequestError("name must be 1-20 chars [a-z0-9-], starting and ending with a letter or digit, e.g. \"build\" or \"pg-1\"", 400);
     }
 
     const offers = await this.allOffers();
@@ -794,7 +543,7 @@ export class ComputeService {
     }
     const hours = clampHours(this.cfg.limits, req.max_hours);
 
-    const name = `hc-${droneSlug(drone)}-${(this.deps.random ?? randomName)()}`;
+    const name = `hc-${droneSlug(drone)}-${req.name ?? (this.deps.random ?? randomName)()}`;
     if (!NAME_RE.test(name)) throw new Error("generated machine name is invalid");
     const createdAt = this.now();
     const expiresAt = new Date(createdAt.getTime() + hours * 3_600_000);
@@ -805,18 +554,16 @@ export class ComputeService {
       provider: this.deps.provider.name,
       drone,
       agent,
-      run,
       type: offer.type,
       cores: offer.cores,
       ramGb: offer.ramGb,
       eurPerHour: offer.eurPerHour,
       location: this.cfg.location,
-      reason: req.reason.trim(),
+      reason: purpose,
       ip: "",
       createdAt: createdAt.toISOString(),
       expiresAt: expiresAt.toISOString(),
       keyPath: join(keysDir, name),
-      createdBecause,
     };
 
     // Check + reserve atomically: parallel creates see each other's reservation.
@@ -849,8 +596,7 @@ export class ComputeService {
         labels: {
           [LABEL.managed]: "true",
           [LABEL.drone]: labelValue(drone),
-          [LABEL.agent]: labelValue(agent),
-          [LABEL.run]: labelValue(run),
+          [LABEL.agent]: labelValue(agent) || "agent",
           [LABEL.expires]: String(Math.floor(expiresAt.getTime() / 1000)),
           [LABEL.host]: this.cfg.hostId,
         },
@@ -869,19 +615,23 @@ export class ComputeService {
       this.pending.delete(name);
     }
     this.log(
-      `${msg.workerHatched} [${drone}] ${name} ${rec.type} ${rec.location} ${hours}h agent=${agent}: ${rec.reason} (because: ${createdBecause})` +
+      `${msg.workerHatched} [${drone}] ${name} ${rec.type} ${rec.location} ${hours}h agent=${agent}${rec.reason ? `: ${rec.reason}` : ""}` +
         (rec.placementNote ? ` [${rec.placementNote}]` : ""),
     );
 
     // Real time: the boot wait polls with real sleeps (deps.now may be a fake clock in tests).
     rec = await this.boot(rec, Date.now() + this.cfg.bootTimeoutSec * 1000, { deleteOnFail: true });
-    this.use(rec.id, run, req.agent);
+    this.use(rec.id);
     return this.deps.ledger.machine(rec.id) ?? rec;
   }
 
   /** Limit + budget check for `offer`; on success `draft` is reserved (counts for parallel creates). Inside the mutex. */
   private reserve(draft: MachineRecord, offer: Offer, hours: number, now: Date): void {
     const ledgerAll = this.deps.ledger.state().machines;
+    const twin = this.pending.get(draft.name);
+    if ((twin && twin !== draft) || ledgerAll.some((m) => !m.destroyedAt && m.name === draft.name)) {
+      throw new RequestError(`a machine named ${draft.name} exists already; pick another name (or omit it)`, 409);
+    }
     const reserved = [...this.pending.values()].filter((m) => m.name !== draft.name);
     const live = [...ledgerAll.filter((m) => !m.destroyedAt), ...reserved];
     checkCreate({
@@ -1012,9 +762,9 @@ export class ComputeService {
     const chain = types.map((t) => `${t.type}: ${why.get(t.type) ?? "not tried"}`).concat(skipped).join("; ");
     this.log(`[compute] no machine for ${who}: ${chain}`);
     throw new LimitError(
-      `No work machine could be created: ${chain}. Nothing smaller than ${first.ramGb} GB is created on purpose. ` +
-        (limitErr ? `${limitErr.message} ` : "Try again in a few minutes. ") +
-        "Stop and tell your lead or the user.",
+      `No machine could be created: ${chain}. The default is never replaced by one with less than ${first.ramGb} GB. ` +
+        (limitErr ? `${limitErr.message} ` : "Try again in a few minutes, or name a type from offers. ") +
+        "If it persists, tell the user.",
     );
   }
 
@@ -1126,7 +876,6 @@ export class ComputeService {
     command: unknown,
     timeout?: unknown,
     workdir?: unknown,
-    run: string | null = null,
     opts: { background?: unknown; log_name?: unknown } = {},
   ): Promise<ExecResponse> {
     const rec = this.own(drone, name);
@@ -1163,18 +912,15 @@ export class ComputeService {
       script =
         `if [ ! -f '${dir}/${WORKDIR_ENV}' ] && command -v ${WORKDIR_HELPER} >/dev/null 2>&1; then ${WORKDIR_HELPER} '${workdir}' >/dev/null || exit 1; ` +
         `elif [ ! -d '${dir}' ]; then mkdir -p '${dir}' || exit 1; fi\ncd '${dir}' || exit 1\n` +
-        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n` +
-        `printf '%s\\n' '${workdir}' > ${WORKDIR_USED} 2>/dev/null || true\n${NODE_ENV_SNIPPET}\n${script}`;
+        `if [ -f ${WORKDIR_ENV} ]; then . ./${WORKDIR_ENV}; fi\n${NODE_ENV_SNIPPET}\n${script}`;
     }
-    this.use(rec.id, run, typeof workdir === "string" ? workdir : undefined);
+    this.use(rec.id);
     try {
       const r = await this.deps.ssh.sshExec({ host: rec.ip, keyPath: rec.keyPath, command: script, timeoutSec: background ? Math.min(t, 300) : t });
-      const retiring = this.deps.ledger.machine(rec.id)?.retiring;
-      const handover = retiring ? this.handover(drone) : {};
-      if (!background) return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr, ...handover };
+      if (!background) return { exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr };
       const pid = Number(/^hatchery-bg-pid (\d+)$/m.exec(r.stdout)?.[1] ?? NaN);
       if (r.exitCode !== 0 || !Number.isInteger(pid)) {
-        return { exitCode: r.exitCode || 1, stdout: r.stdout, stderr: r.stderr || "could not start the background command", background: true, ...handover };
+        return { exitCode: r.exitCode || 1, stdout: r.stdout, stderr: r.stderr || "could not start the background command", background: true };
       }
       return {
         exitCode: 0,
@@ -1184,54 +930,10 @@ export class ComputeService {
         pid,
         log,
         hint: `Running detached (own session, pid ${pid}). Output: \`tail -n 50 ${log}\`. Alive: \`kill -0 ${pid}\`. Stop: \`kill -- -${pid}\` (whole process group).`,
-        ...handover,
       };
     } finally {
-      this.use(rec.id, run);
+      this.use(rec.id);
     }
-  }
-
-  /**
-   * Moves the drone to a machine of another type: creates the new one (it
-   * becomes the work machine) and retires `name` and any other active one.
-   * `name` is the machine the caller last saw (`from`): if it was already
-   * replaced, or a replacement is being created, that one is returned instead
-   * (`reused: true`). Needs a reason, and upgradeSuggested on the current
-   * machine or `override` (see replace()); without `type`, or with the
-   * current type, it is a fresh machine of the same size (the reason only). Nothing is copied: agents push their
-   * branches to the new machine. The old machine stays reachable and is
-   * deleted by the reaper once idle at the end of its paid hour.
-   */
-  async resize(drone: string, run: string, name: string, req: ResizeRequest) {
-    const old =
-      this.deps.ledger.live().find((m) => m.name === name && m.drone === drone) ??
-      this.deps.ledger.state().machines.find((m) => m.name === name && m.drone === drone);
-    if (!old) throw new RequestError(`machine ${name} not found`, 404);
-    if (!req || typeof req !== "object") throw new RequestError("body must be a JSON object", 400);
-    if (req.type !== undefined && (typeof req.type !== "string" || !req.type)) throw new RequestError("type must be a machine type from GET /offers", 400);
-    const r = await this.replace(
-      drone,
-      run,
-      {
-        type: req.type ?? old.type,
-        reason: typeof req.reason === "string" ? req.reason.slice(0, 500) : req.reason,
-        agent: req.agent ?? old.agent,
-        override: req.override,
-        from: name,
-      },
-      "resize",
-    );
-    const retired = this.deps.ledger.liveForDrone(drone).filter((m) => m.retiring).map((m) => m.name);
-    if (!r.reused) this.log(`${msg.workerResized} [${drone}] ${old.name} -> ${r.rec.name} (${r.rec.type})`);
-    return {
-      machine: this.view(r.rec),
-      reused: r.reused,
-      retiring: retired,
-      note: r.reused
-        ? r.note!
-        : `${r.rec.name} is now the drone's work machine. ${retired.join(", ")} keep${retired.length === 1 ? "s" : ""} running until idle at the end ` +
-          `of a paid hour: push your branches to ${r.rec.name}:/work/<agent> now and continue there; start port forwards again on ${r.rec.name}.`,
-    };
   }
 
   // --- host-side administration (CLI / management socket) -------------------
@@ -1259,7 +961,7 @@ export class ComputeService {
       location: m.location ?? this.cfg.location,
       ...(m.destroyedAt
         ? {}
-        : { retiring: !!m.retiring, idleMinutes: machineStatus(m, this.cfg, now).idleMinutes, load5: m.samples?.at(-1)?.load5 ?? null }),
+        : { idleMinutes: machineStatus(m, now).idleMinutes, load5: m.samples?.at(-1)?.load5 ?? null }),
       state: m.destroyedAt ? "destroyed" : atProvider && !ids.has(m.id) ? "missing" : "live",
       ...(m.destroyReason ? { destroyReason: m.destroyReason } : {}),
       ...(m.tailnetHost ? { tailnetHost: this.tailnetName(m.tailnetHost) } : {}),
@@ -1297,7 +999,6 @@ export class ComputeService {
       defaultType: this.cfg.defaultType,
       idleMinutes: this.cfg.idleMinutes,
       hourEndMinutes: this.cfg.hourEndMinutes,
-      upgradeAfterMinutes: this.cfg.upgradeAfterMinutes,
     };
   }
 

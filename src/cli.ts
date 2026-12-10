@@ -519,7 +519,7 @@ computeCmd
       console.log(
         `  ${r.state.padEnd(9)} ${r.name.padEnd(22)} ${r.drone} agent=${r.agent} ${r.type}${r.location ? `@${r.location}` : ""} ` +
           `age ${age(r.createdAt)} ${r.costEur.toFixed(2)} EUR ${expires}` +
-          `${r.ready ? "" : r.state === "live" && !r.retiring ? " (booting)" : " (not ready)"}${r.retiring ? " retiring" : ""}` +
+          `${r.ready ? "" : r.state === "live" ? " (booting)" : " (not ready)"}` +
           `${r.state === "live" && r.idleMinutes !== undefined ? ` idle ${r.idleMinutes}m` : ""}` +
           `${typeof r.load5 === "number" ? ` load5 ${r.load5}` : ""}${r.tailnetHost && r.state === "live" ? ` tailnet ${r.tailnetHost}` : ""}` +
           `${r.destroyReason ? ` [${r.destroyReason}]` : ""}`,
@@ -540,8 +540,8 @@ computeCmd
         `maxCores ${s.limits.maxCores}, maxHours ${s.limits.maxHours}, defaultHours ${s.limits.defaultHours}`,
     );
     console.log(
-      `  Policy:    default ${s.defaultType}, deleted when idle ${s.idleMinutes} min and <= ${s.hourEndMinutes} min left ` +
-        `in the paid hour, upgrade suggested after ${s.upgradeAfterMinutes} min at the limit`,
+      `  Cleanup:   default type ${s.defaultType}; a forgotten machine is deleted when idle ${s.idleMinutes} min ` +
+        `and <= ${s.hourEndMinutes} min are left in its paid hour`,
     );
   });
 

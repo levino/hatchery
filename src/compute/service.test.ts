@@ -24,7 +24,7 @@ async function rejectsStatus(p: Promise<unknown>, status: number, re?: RegExp) {
 test("create: ready machine with key, ssh command, labels and ledger record", async () => {
   const k = makeKit();
   try {
-    const { machine } = await k.svc.create(A, "run-1", { type: "ccx23", reason: "tests", agent: "sub-1" });
+    const { machine } = await k.svc.create(A, { type: "ccx23", reason: "tests", agent: "sub-1" });
     assert.match(machine.name, /^hc-orgalp-[a-z0-9]{8}$/);
     assert.equal(machine.ip, "10.0.0.1");
     assert.equal(machine.ready, true);
@@ -41,7 +41,8 @@ test("create: ready machine with key, ssh command, labels and ledger record", as
     assert.equal(spec.labels[LABEL.managed], "true");
     assert.equal(spec.labels[LABEL.drone], A);
     assert.equal(spec.labels[LABEL.agent], "sub-1");
-    assert.equal(spec.labels[LABEL.run], "run-1");
+    assert.equal(machine.eurPerHour, 1);
+    assert.equal(machine.purpose, "tests");
     assert.equal(spec.labels[LABEL.host], "testhost");
     assert.equal(spec.labels[LABEL.expires], String(Date.parse("2026-12-08T12:00:00Z") / 1000));
     assert.match(spec.userData, /ssh-ed25519 AAAA/);
@@ -55,13 +56,17 @@ test("create: ready machine with key, ssh command, labels and ledger record", as
   }
 });
 
-test("create: validates type and reason, enforces maxCores and maxHours", async () => {
+test("create: validates type, purpose and name, enforces maxCores and maxHours", async () => {
   const k = makeKit();
   try {
-    await rejectsStatus(k.svc.create(A, "r", { type: "nope", reason: "x" }), 400, /unknown machine type/);
-    await rejectsStatus(k.svc.create(A, "r", { type: "ccx23", reason: " " }), 400, /reason/);
-    await rejectsStatus(k.svc.create(A, "r", { type: "ccx63", reason: "x" }), 403, /maxCores/);
-    await rejectsStatus(k.svc.create(A, "r", { type: "ccx23", reason: "x", max_hours: 9 }), 403, /maxHours/);
+    await rejectsStatus(k.svc.create(A, { type: "nope", reason: "x" }), 400, /unknown machine type/);
+    await rejectsStatus(k.svc.create(A, { type: "ccx23", purpose: "x".repeat(501) }), 400, /purpose is too long/);
+    await rejectsStatus(k.svc.create(A, { type: "ccx23", purpose: 5 } as never), 400, /purpose must be a string/);
+    for (const bad of ["Big", "-x", "x-", "a_b", "x".repeat(21), ""]) {
+      await rejectsStatus(k.svc.create(A, { type: "ccx23", name: bad }), 400, /name must be/);
+    }
+    await rejectsStatus(k.svc.create(A, { type: "ccx63", reason: "x" }), 403, /maxCores/);
+    await rejectsStatus(k.svc.create(A, { type: "ccx23", reason: "x", max_hours: 9 }), 403, /maxHours/);
     assert.equal(k.provider.created.length, 0);
     const { offers } = await k.svc.offers();
     assert.deepEqual(offers.map((o) => o.type), ["cx22", "ccx23", "cx43", "cx53", "cpx51", "ccx33"]);
@@ -73,11 +78,13 @@ test("create: validates type and reason, enforces maxCores and maxHours", async 
 test("create: maxMachinesPerDrone and maxMachines", async () => {
   const k = makeKit({ cfg: { limits: { dailyBudgetEur: 100, maxMachines: 3, maxMachinesPerDrone: 2, maxCores: 16, maxHours: 8, defaultHours: 1 } } });
   try {
-    const m1 = (await k.svc.create(A, "r", { type: "cx22", reason: "1" })).machine;
-    const m2 = (await k.svc.resize(A, "r", m1.name, { type: "cx22", reason: "2", override: true })).machine;
-    await rejectsStatus(k.svc.resize(A, "r", m2.name, { type: "cx22", reason: "3", override: true }), 403, /maxMachinesPerDrone/);
-    await k.svc.create(B, "rb", { type: "cx22", reason: "4" });
-    await rejectsStatus(k.svc.create("hatchery-org-gamma", "rc", { type: "cx22", reason: "5" }), 403, /maxMachines reached/);
+    const m1 = (await k.svc.create(A, { type: "cx22", reason: "1" })).machine;
+    await k.svc.create(A, { type: "cx22", reason: "2" });
+    await rejectsStatus(k.svc.create(A, { type: "cx22", reason: "3" }), 403, /maxMachinesPerDrone reached: 2 machines running for drone/);
+    await k.svc.destroy(A, m1.name);
+    await k.svc.create(A, { type: "cx22", reason: "3" });
+    await k.svc.create(B, { type: "cx22", reason: "4" });
+    await rejectsStatus(k.svc.create("hatchery-org-gamma", { type: "cx22", reason: "5" }), 403, /maxMachines reached/);
   } finally {
     k.cleanup();
   }
@@ -88,7 +95,7 @@ test("create: parallel creates cannot jointly overshoot budget or maxMachines", 
   k.provider.createDelayMs = 30;
   try {
     const results = await Promise.allSettled(
-      Array.from({ length: 5 }, (_, i) => k.svc.create(`hatchery-org-d${i}`, `r${i}`, { type: "ccx23", reason: `p${i}` })),
+      Array.from({ length: 5 }, (_, i) => k.svc.create(`hatchery-org-d${i}`, { type: "ccx23", reason: `p${i}` })),
     );
     const ok = results.filter((r) => r.status === "fulfilled");
     const refused = results.filter((r) => r.status === "rejected");
@@ -104,7 +111,7 @@ test("create: parallel creates cannot jointly overshoot budget or maxMachines", 
   k2.provider.createDelayMs = 30;
   try {
     const results = await Promise.allSettled(
-      Array.from({ length: 6 }, (_, i) => k2.svc.create(`hatchery-org-d${i}`, `r${i}`, { type: "cx22", reason: `p${i}` })),
+      Array.from({ length: 6 }, (_, i) => k2.svc.create(`hatchery-org-d${i}`, { type: "cx22", reason: `p${i}` })),
     );
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 3);
     assert.equal(k2.provider.machines.size, 3);
@@ -117,13 +124,13 @@ test("create: a failed provider create frees the reservation", async () => {
   const k = makeKit({ cfg: { limits: { dailyBudgetEur: 2, maxMachines: 6, maxMachinesPerDrone: 6, maxCores: 16, maxHours: 8, defaultHours: 2 } } });
   try {
     k.provider.failCreate = new Error(`HTTP 500 boom Bearer ${HETZNER_TOKEN}`);
-    const { error, output } = await captureConsole(() => k.svc.create(A, "r", { type: "ccx23", reason: "x" }));
+    const { error, output } = await captureConsole(() => k.svc.create(A, { type: "ccx23", reason: "x" }));
     assert.ok(error instanceof RequestError && error.status === 502);
     assert.ok(!error.message.includes(HETZNER_TOKEN), error.message);
     assert.ok(!output.includes(HETZNER_TOKEN));
     assert.equal(k.ledger.state().machines.length, 0);
     k.provider.failCreate = null;
-    await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    await k.svc.create(A, { type: "ccx23", reason: "x" });
   } finally {
     k.cleanup();
   }
@@ -141,7 +148,7 @@ test("create: no capacity in the location -> next fallback location (same zone),
       if (spec.location === "nbg1") throw capacityError(503, "resource_unavailable");
       return orig(spec);
     };
-    const r = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    const r = await k.svc.create(A, { type: "ccx23", reason: "x" });
     assert.equal(r.machine.ready, true);
     assert.equal(r.machine.location, "fsn1");
     assert.equal(r.machine.type, "ccx23");
@@ -163,11 +170,11 @@ test("create: default type sold out everywhere -> next type of the chain (each i
       if (spec.type === "cx53" || spec.type === "cpx51") throw capacityError(412, "placement_error");
       return orig(spec);
     };
-    await rejectsStatus(k.svc.create(A, "r", { type: "cx53", reason: "pinned" }), 503, /no capacity for cx53 right now \(tried: cx53 in nbg1: no capacity \(placement_error\); cx53 in fsn1.*hel1/);
+    await rejectsStatus(k.svc.create(A, { type: "cx53", reason: "pinned" }), 503, /no capacity for cx53 right now \(tried: cx53 in nbg1: no capacity \(placement_error\); cx53 in fsn1.*hel1/);
     assert.equal(k.ledger.state().machines.length, 0);
     assert.equal(k.svc.budget().budgetLeftEur, 20);
     asked.length = 0;
-    const r = await k.svc.create(A, "r", { reason: "default" });
+    const r = await k.svc.create(A, { reason: "default" });
     assert.equal(r.machine.type, "ccx33");
     assert.equal(r.machine.ramGb, 32);
     assert.deepEqual(asked, ["cx53@nbg1", "cx53@fsn1", "cx53@hel1", "cpx51@nbg1", "cpx51@fsn1", "cpx51@hel1", "ccx33@nbg1"], "cx22 (4 GB) is never tried");
@@ -198,7 +205,7 @@ test("create: default type over the project core limit -> next type of the chain
       }
       return orig(spec);
     };
-    const r = await k.svc.create(A, "r", { reason: "default", agent: "lead" });
+    const r = await k.svc.create(A, { reason: "default", agent: "lead" });
     assert.equal(r.machine.type, "ccx33");
     assert.equal(shared, 2, "one try per type: another location of the same project changes nothing");
     assert.match(r.note!, /^asked cx53, got ccx33 .* because cx53: project core limit \(resource_limit_exceeded\)/);
@@ -210,7 +217,7 @@ test("create: default type over the project core limit -> next type of the chain
     assert.ok(o.offers.find((x) => x.type === "cpx51")!.overCoreLimit);
     assert.equal(o.offers.find((x) => x.type === "ccx33")!.overCoreLimit, undefined);
     // a caller-named type: 403 at once, no fallback
-    await rejectsStatus(k.svc.create(B, "r", { type: "cx53", reason: "pinned" }), 403, /shared core limit reached for cx53 \(resource_limit_exceeded\).*overCoreLimit; don't retry it/s);
+    await rejectsStatus(k.svc.create(B, { type: "cx53", reason: "pinned" }), 403, /shared core limit reached for cx53 \(resource_limit_exceeded\).*overCoreLimit; don't retry it/s);
   } finally {
     k.cleanup();
   }
@@ -224,9 +231,9 @@ test("create: every type of the chain fails -> 403 naming each, never a smaller 
       throw capacityError(503, "resource_unavailable");
     };
     await rejectsStatus(
-      k.svc.create(A, "r", { reason: "default" }),
+      k.svc.create(A, { reason: "default" }),
       403,
-      /No work machine could be created: cx53: no capacity in nbg1, fsn1, hel1; cpx51: no capacity in nbg1, fsn1, hel1; ccx33: project core limit \(resource_limit_exceeded\); cx43 skipped \(16 GB < 32 GB of cx53\)\. Nothing smaller than 32 GB/,
+      /No machine could be created: cx53: no capacity in nbg1, fsn1, hel1; cpx51: no capacity in nbg1, fsn1, hel1; ccx33: project core limit \(resource_limit_exceeded\); cx43 skipped \(16 GB < 32 GB of cx53\)\. The default is never replaced by one with less than 32 GB/,
     );
     assert.equal(k.ledger.state().machines.length, 0);
     assert.equal(k.provider.created.length, 0);
@@ -247,7 +254,7 @@ test("create: a location the type is not offered in is skipped; 'unsupported loc
       if (spec.location === "nbg1") throw Object.assign(new Error("unsupported location for server type"), { status: 422, code: "invalid_input" });
       return create(spec);
     };
-    const r = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    const r = await k.svc.create(A, { type: "ccx23", reason: "x" });
     assert.equal(r.machine.location, "hel1");
     assert.deepEqual(k.provider.locations, ["hel1"], "fsn1 not tried (nbg1 threw before create() recorded it)");
   } finally {
@@ -271,7 +278,7 @@ test("create: project core limit -> 403 at once (no other location), limit learn
       });
     };
     await rejectsStatus(
-      k.svc.create(A, "r", { reason: "x" }),
+      k.svc.create(A, { reason: "x" }),
       403,
       /Hetzner project shared core limit reached for cx43 \(resource_limit_exceeded\).*ask Levin to raise it in the Hetzner console.*In use now: 6 shared cores; this cx43 needs 8/s,
     );
@@ -288,7 +295,7 @@ test("create: project core limit -> 403 at once (no other location), limit learn
     k.provider.create = async () => {
       throw Object.assign(new Error("server limit exceeded"), { status: 403, code: "server_limit_exceeded" });
     };
-    await rejectsStatus(k.svc.create(A, "r", { type: "cx22", reason: "x" }), 403, /project server limit reached for cx22 \(server_limit_exceeded\)/);
+    await rejectsStatus(k.svc.create(A, { type: "cx22", reason: "x" }), 403, /project server limit reached for cx22 \(server_limit_exceeded\)/);
   } finally {
     k.cleanup();
   }
@@ -302,7 +309,7 @@ test("create: other provider errors are a 502 without retries", async () => {
       calls++;
       throw Object.assign(new Error("Hetzner POST /servers -> HTTP 503 (service_error: oops)"), { status: 503, code: "service_error" });
     };
-    await rejectsStatus(k.svc.create(A, "r", { reason: "x" }), 502, /provider refused/);
+    await rejectsStatus(k.svc.create(A, { reason: "x" }), 502, /provider refused/);
     assert.equal(calls, 1);
   } finally {
     k.cleanup();
@@ -321,7 +328,7 @@ test("safety: unrelated servers in the provider project are never listed or dest
     const all = () => [...k.provider.machines.values()];
     k.provider.list = async () => all();
 
-    const mine = (await k.svc.create(A, "r", { type: "cx22", reason: "x" })).machine;
+    const mine = (await k.svc.create(A, { type: "cx22", reason: "x" })).machine;
     assert.deepEqual((await k.svc.listAll({ all: true })).map((r) => r.name), [mine.name]);
     for (const n of ["prod-db", "1", "hc-lookalike", "2", "hc-other-host", "3"]) {
       await rejectsStatus(k.svc.destroyAny(n), 404);
@@ -343,7 +350,7 @@ test("create: waits for a late IP", async () => {
   const k = makeKit();
   k.provider.ipAfterLists = 3;
   try {
-    const { machine } = await k.svc.create(A, "r", { type: "cx22", reason: "x" });
+    const { machine } = await k.svc.create(A, { type: "cx22", reason: "x" });
     assert.equal(machine.ip, "10.0.0.1");
     assert.equal(k.ledger.machine(machine.name)!.ip, "10.0.0.1");
   } finally {
@@ -354,7 +361,7 @@ test("create: waits for a late IP", async () => {
 test("create: boot timeout deletes the machine and its key", async () => {
   const k = makeKit({ ssh: { ready: () => false } });
   try {
-    await rejectsStatus(k.svc.create(A, "r", { type: "cx22", reason: "x" }), 504, /did not become ready/);
+    await rejectsStatus(k.svc.create(A, { type: "cx22", reason: "x" }), 504, /did not become ready/);
     assert.equal(k.provider.machines.size, 0);
     const [rec] = k.ledger.state().machines;
     assert.equal(rec.destroyReason, "boot-timeout");
@@ -369,13 +376,12 @@ test("create: boot timeout deletes the machine and its key", async () => {
 test("drone isolation: other drones' machines are invisible and untouchable", async () => {
   const k = makeKit();
   try {
-    const { machine } = await k.svc.create(A, "r", { type: "cx22", reason: "x" });
+    const { machine } = await k.svc.create(A, { type: "cx22", reason: "x" });
     assert.equal(k.svc.list(B).machines.length, 0);
     assert.equal(k.svc.list(A).machines.length, 1);
     for (const p of [
       k.svc.destroy(B, machine.name),
       k.svc.exec(B, machine.name, "id"),
-      k.svc.resize(B, "rb", machine.name, { type: "ccx23", reason: "x" }),
     ]) {
       await assert.rejects(p, (err: unknown) => {
         assert.ok(err instanceof RequestError && err.status === 404);
@@ -392,7 +398,7 @@ test("drone isolation: other drones' machines are invisible and untouchable", as
 test("destroy: provider delete, ledger reason, keys removed, cost returned", async () => {
   const k = makeKit();
   try {
-    const { machine } = await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    const { machine } = await k.svc.create(A, { type: "ccx23", reason: "x" });
     const rec = k.ledger.machine(machine.name)!;
     k.clock.t += 90 * 60_000;
     const r = await k.svc.destroy(A, machine.name);
@@ -410,7 +416,7 @@ test("destroy: provider delete, ledger reason, keys removed, cost returned", asy
 test("exec: default and max timeout", async () => {
   const k = makeKit({ ssh: { exec: () => ({ exitCode: 3, stdout: "out", stderr: "err" }) } });
   try {
-    const { machine } = await k.svc.create(A, "r", { type: "cx22", reason: "x" });
+    const { machine } = await k.svc.create(A, { type: "cx22", reason: "x" });
     assert.deepEqual(await k.svc.exec(A, machine.name, "make test"), { exitCode: 3, stdout: "out", stderr: "err" });
     const call = k.ssh.calls.at(-1)!;
     assert.equal(call.command, "make test");
@@ -424,22 +430,10 @@ test("exec: default and max timeout", async () => {
   }
 });
 
-test("heartbeat: a run id belongs to one drone", () => {
-  const k = makeKit();
-  try {
-    assert.deepEqual(k.svc.heartbeat("run-1", A), { ok: true });
-    assert.throws(() => k.svc.heartbeat("run-1", B), (e: unknown) => e instanceof RequestError && e.status === 409);
-    assert.throws(() => k.svc.heartbeat("bad run", A), (e: unknown) => e instanceof RequestError && e.status === 400);
-    assert.ok(k.ledger.runAlive("run-1", 900, new Date(k.clock.t)));
-  } finally {
-    k.cleanup();
-  }
-});
-
 test("hostStatus and status report budget without secrets", async () => {
   const k = makeKit();
   try {
-    await k.svc.create(A, "r", { type: "ccx23", reason: "x" });
+    await k.svc.create(A, { type: "ccx23", reason: "x" });
     const s = await k.svc.hostStatus(A);
     assert.equal(s.liveMachines, 1);
     assert.equal(s.runningDrones, 2);
@@ -453,40 +447,56 @@ test("hostStatus and status report budget without secrets", async () => {
   }
 });
 
-// --- one shared work machine per drone ---------------------------------------
+// --- the drone manages its own machines ----------------------------------------
 
-test("create: default type, then the drone's machine is reused by other agents", async () => {
+test("create: every call is a new machine (default type), as many as the drone needs up to maxMachinesPerDrone", async () => {
   const k = makeKit();
   try {
-    const first = await k.svc.create(A, "run-lead", { reason: "build", agent: "lead" });
-    assert.equal(first.reused, false);
+    const first = await k.svc.create(A, { purpose: "build", agent: "lead" });
     assert.equal(first.machine.type, "cx43");
     assert.equal(first.machine.cores, 8);
-    const second = await k.svc.create(A, "run-tester", { reason: "tests", agent: "tester", type: "ccx23", max_hours: 1 });
-    assert.equal(second.reused, true);
-    assert.equal(second.machine.name, first.machine.name);
-    assert.equal(second.machine.type, "cx43");
-    assert.match(second.note!, /\/work\/<agent>/);
-    assert.match(second.note!, /You asked for ccx23, it is cx43/);
-    assert.equal(k.provider.created.length, 1);
-    assert.deepEqual(second.machine.agents.sort(), ["lead", "tester"]);
-    // Another drone gets its own machine.
-    const other = await k.svc.create(B, "run-b", { reason: "x" });
-    assert.equal(other.reused, false);
-    assert.notEqual(other.machine.name, first.machine.name);
+    assert.equal(first.machine.purpose, "build");
+    assert.equal("reused" in first, false);
+    const second = await k.svc.create(A, { agent: "tester", type: "ccx23", max_hours: 1 });
+    assert.notEqual(second.machine.name, first.machine.name);
+    assert.equal(second.machine.type, "ccx23");
+    assert.equal(second.machine.purpose, "");
+    assert.equal(k.provider.created.length, 2);
+    const l = k.svc.list(A);
+    assert.equal(l.maxMachinesPerDrone, 3);
+    assert.deepEqual(l.machines.map((m) => m.name), [first.machine.name, second.machine.name]);
+    assert.ok(l.machines.every((m) => !("active" in m) && !("upgradeSuggested" in m) && !("notice" in m)));
+    assert.equal(k.svc.list(B).machines.length, 0);
+    assert.ok(k.logs.some((x) => x.includes(`${first.machine.name} cx43 nbg1 2h agent=lead: build`)));
   } finally {
     k.cleanup();
   }
 });
 
-test("create: parallel creates of one drone share one machine", async () => {
+test("create: parallel creates of one drone are separate machines", async () => {
   const k = makeKit();
   k.provider.createDelayMs = 30;
   try {
-    const rs = await Promise.all([1, 2, 3].map((i) => k.svc.create(A, `run-${i}`, { reason: `r${i}`, agent: `a${i}` })));
-    assert.equal(k.provider.created.length, 1);
-    assert.equal(new Set(rs.map((r) => r.machine.name)).size, 1);
-    assert.deepEqual(rs.map((r) => r.reused).sort(), [false, true, true]);
+    const rs = await Promise.all([1, 2, 3].map((i) => k.svc.create(A, { purpose: `p${i}` })));
+    assert.equal(k.provider.created.length, 3);
+    assert.equal(new Set(rs.map((r) => r.machine.name)).size, 3);
+  } finally {
+    k.cleanup();
+  }
+});
+
+test("create: an optional name labels the machine (hc-<drone>-<name>); a live twin is a 409", async () => {
+  const k = makeKit();
+  k.provider.createDelayMs = 20;
+  try {
+    const m = (await k.svc.create(A, { name: "pg", purpose: "postgres for e2e" })).machine;
+    assert.equal(m.name, "hc-orgalp-pg");
+    await rejectsStatus(k.svc.create(A, { name: "pg" }), 409, /hc-orgalp-pg exists already/);
+    // two parallel creates with the same name: one wins
+    const rs = await Promise.allSettled([k.svc.create(A, { name: "build" }), k.svc.create(A, { name: "build" })]);
+    assert.deepEqual(rs.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+    await k.svc.destroy(A, m.name);
+    assert.equal((await k.svc.create(A, { name: "pg" })).machine.name, "hc-orgalp-pg", "free again once destroyed");
   } finally {
     k.cleanup();
   }
@@ -495,55 +505,7 @@ test("create: parallel creates of one drone share one machine", async () => {
 test("create: an unknown default type is a 400 that says so", async () => {
   const k = makeKit({ cfg: { defaultType: "cx99" } });
   try {
-    await rejectsStatus(k.svc.create(A, "r", { reason: "x" }), 400, /default type cx99 \(compute\.defaultType\)/);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("create: force_new/override/from are gone (400 points to resize); create only ever hands out the one machine", async () => {
-  const k = makeKit();
-  try {
-    const old = (await k.svc.create(A, "r1", { reason: "a" })).machine;
-    for (const extra of [{ force_new: true }, { override: true }, { from: old.name }]) {
-      await rejectsStatus(k.svc.create(A, "r1", { reason: "b", ...extra } as never), 400, /force_new\/override\/from are gone.*call resize/);
-    }
-    assert.equal((await k.svc.create(A, "r2", { reason: "c", type: "cx53" })).machine.name, old.name);
-    assert.equal(k.provider.machines.size, 1);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("resize: bigger machine becomes the work machine, the old one retires (not deleted)", async () => {
-  const k = makeKit({ cfg: { limits: { dailyBudgetEur: 20, maxMachines: 6, maxMachinesPerDrone: 2, maxCores: 16, maxHours: 12, defaultHours: 10 } } });
-  try {
-    const old = (await k.svc.create(A, "r", { reason: "small", agent: "a1" })).machine;
-    const r = await k.svc.resize(A, "r", old.name, { type: "cx53", reason: "load at limit", override: true });
-    assert.equal(r.machine.type, "cx53");
-    assert.equal(r.machine.agent, "a1");
-    assert.deepEqual(r.retiring, [old.name]);
-    assert.match(r.note, /push your branches/);
-    assert.equal(k.provider.machines.size, 2);
-    assert.equal(k.ledger.machine(old.name)!.destroyedAt, undefined);
-    assert.equal(k.ledger.machine(old.name)!.retiring, true);
-    assert.equal(r.machine.expiresAt, new Date(k.clock.t + 10 * 3_600_000).toISOString());
-    assert.equal((await k.svc.create(A, "r9", { reason: "x" })).machine.name, r.machine.name);
-    // old + new = maxMachinesPerDrone: no third machine until the old one is gone
-    await rejectsStatus(k.svc.resize(A, "r", r.machine.name, { type: "ccx23", reason: "x", override: true }), 403, /maxMachinesPerDrone/);
-    // exec still works on the retiring machine (agents move their work)
-    await k.svc.exec(A, old.name, "git -C /work/a1 log -1");
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("resize: if the new machine fails, the old one stays the work machine", async () => {
-  const k = makeKit({ ssh: { ready: (host) => host === "10.0.0.1" } });
-  try {
-    const old = (await k.svc.create(A, "r", { reason: "small" })).machine;
-    await rejectsStatus(k.svc.resize(A, "r", old.name, { type: "cx53", reason: "x", override: true }), 504);
-    assert.deepEqual(k.svc.list(A).machines.map((m) => [m.name, m.retiring]), [[old.name, false]]);
+    await rejectsStatus(k.svc.create(A, { reason: "x" }), 400, /default type cx99 \(compute\.defaultType\)/);
   } finally {
     k.cleanup();
   }
@@ -552,16 +514,14 @@ test("resize: if the new machine fails, the old one stays the work machine", asy
 test("exec: workdir runs in /work/<workdir>, created by hatchery-workdir; counts as use", async () => {
   const k = makeKit();
   try {
-    const m = (await k.svc.create(A, "run-1", { reason: "x", agent: "lead" })).machine;
+    const m = (await k.svc.create(A, { reason: "x", agent: "lead" })).machine;
     k.clock.t += 25 * 60_000;
     assert.equal(k.svc.list(A).machines[0].idleMinutes, 25);
-    await k.svc.exec(A, m.name, "npm test", undefined, "tester-1", "run-2");
+    await k.svc.exec(A, m.name, "npm test", undefined, "tester-1");
     const cmd = k.ssh.calls.at(-1)!.command;
     assert.match(cmd, /^if \[ ! -f '\/work\/tester-1\/\.hatchery-env' \] && .*\/usr\/local\/bin\/hatchery-workdir 'tester-1'/);
-    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nprintf '%s\\n' 'tester-1' > \.hatchery-used 2>\/dev\/null \|\| true\nif \[ -x \/usr\/local\/bin\/hatchery-node \]; then __hn=\$\(\/usr\/local\/bin\/hatchery-node env\) && eval "\$__hn"; unset __hn; fi\nnpm test$/);
-    const v = k.svc.list(A).machines[0];
-    assert.equal(v.idleMinutes, 0);
-    assert.deepEqual(v.agents.sort(), ["tester-1"]); // lead's create was 25 min ago
+    assert.match(cmd, /\ncd '\/work\/tester-1' \|\| exit 1\nif \[ -f \.hatchery-env \]; then \. \.\/\.hatchery-env; fi\nif \[ -x \/usr\/local\/bin\/hatchery-node \]; then __hn=\$\(\/usr\/local\/bin\/hatchery-node env\) && eval "\$__hn"; unset __hn; fi\nnpm test$/);
+    assert.equal(k.svc.list(A).machines[0].idleMinutes, 0);
     for (const bad of ["../x", ".git", "a/b", "-rf", "x".repeat(65), ""]) {
       await rejectsStatus(k.svc.exec(A, m.name, "true", undefined, bad), 400, /workdir/);
     }
@@ -575,8 +535,8 @@ test("exec: workdir runs in /work/<workdir>, created by hatchery-workdir; counts
 test("exec background: detached via setsid nohup, log under the folder, returns pid + log at once", async () => {
   const k = makeKit({ ssh: { exec: (c) => (/hatchery-bg-pid/.test(c.command) ? { stdout: "hatchery-bg-pid 4242\n" } : {}) } });
   try {
-    const m = (await k.svc.create(A, "run-1", { reason: "x" })).machine;
-    const r = await k.svc.exec(A, m.name, "pnpm dev --port $PORT_BASE", undefined, "lead", "run-1", { background: true, log_name: "dev" });
+    const m = (await k.svc.create(A, { reason: "x" })).machine;
+    const r = await k.svc.exec(A, m.name, "pnpm dev --port $PORT_BASE", undefined, "lead", { background: true, log_name: "dev" });
     assert.equal(r.exitCode, 0);
     assert.equal(r.pid, 4242);
     assert.equal(r.log, "/work/lead/.hatchery-logs/dev.log");
@@ -586,11 +546,11 @@ test("exec background: detached via setsid nohup, log under the folder, returns 
     assert.match(cmd, /hatchery-node env/, "the folder's node is on PATH for the background command too");
     assert.match(cmd, /setsid nohup sh -c 'pnpm dev --port \$PORT_BASE' >> '\/work\/lead\/\.hatchery-logs\/dev\.log' 2>&1 < \/dev\/null &/);
     // default log name, no folder
-    const r2 = await k.svc.exec(A, m.name, "sleep 100", undefined, undefined, null, { background: true });
+    const r2 = await k.svc.exec(A, m.name, "sleep 100", undefined, undefined, { background: true });
     assert.match(r2.log!, /^\/var\/log\/hatchery\/bg-2026-12-08T10-00-00-000Z\.log$/);
-    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { background: "yes" }), 400, /background must be a boolean/);
-    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { background: true, log_name: "../x" }), 400, /log_name/);
-    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, null, { log_name: "dev" }), 400, /only with background/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, { background: "yes" }), 400, /background must be a boolean/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, { background: true, log_name: "../x" }), 400, /log_name/);
+    await rejectsStatus(k.svc.exec(A, m.name, "x", undefined, undefined, { log_name: "dev" }), 400, /only with background/);
   } finally {
     k.cleanup();
   }
@@ -599,162 +559,21 @@ test("exec background: detached via setsid nohup, log under the folder, returns 
 test("list/host_status: billing hour and idle view", async () => {
   const k = makeKit();
   try {
-    const m = (await k.svc.create(A, "r", { reason: "x" })).machine;
+    const m = (await k.svc.create(A, { reason: "x" })).machine;
     assert.equal(m.paidUntil, "2026-12-08T11:00:00.000Z");
     assert.equal(m.minutesLeftInPaidHour, 60);
     assert.equal(m.idleMinutes, 0);
     assert.equal(m.load1, null);
-    assert.equal(m.upgradeSuggested, false);
     k.clock.t += 70 * 60_000;
     const v = k.svc.list(A).machines[0];
     assert.equal(v.paidUntil, "2026-12-08T12:00:00.000Z");
     assert.equal(v.minutesLeftInPaidHour, 50);
     assert.equal(v.idleMinutes, 70);
     const hs = await k.svc.hostStatus(A);
-    assert.deepEqual(hs.machines.map((x) => [x.name, x.idleMinutes, x.retiring]), [[m.name, 70, false]]);
+    assert.deepEqual(hs.machines.map((x) => [x.name, x.idleMinutes, x.eurPerHour]), [[m.name, 70, 0.03]]);
+    assert.equal(hs.maxMachinesPerDrone, 3);
     assert.ok(!JSON.stringify(hs).includes("PRIVATE KEY"));
     assert.deepEqual((await k.svc.hostStatus(B)).machines, []);
-  } finally {
-    k.cleanup();
-  }
-});
-
-// --- several orchestrators, one machine ----------------------------------------
-
-/** Load samples that make `name` show upgradeSuggested (load5 >= cores for 50 min). */
-function atLimit(k: ReturnType<typeof makeKit>, name: string) {
-  const id = k.ledger.machine(name)!.id;
-  k.ledger.modifyMachine(id, (m) => {
-    m.samples = Array.from({ length: 10 }, (_, i) => ({
-      at: new Date(k.clock.t - (45 - i * 5) * 60_000).toISOString(),
-      load1: 9, load5: 9, load15: 9, cores: 8, memUsedPct: 50, sshSessions: 1, oomKills: 0,
-    }));
-  });
-}
-
-test("replace: resize needs a reason, and upgradeSuggested or override (403 explains); same type = replacement of a broken machine", async () => {
-  const k = makeKit();
-  try {
-    const m = (await k.svc.create(A, "run-a", { reason: "build", agent: "s-aaaaaa" })).machine;
-    assert.equal(k.svc.list(A).machines[0].createdBecause, "first work machine of the drone");
-    k.clock.t += 30 * 60_000;
-    await rejectsStatus(k.svc.resize(A, "run-a", m.name, { type: "cx53", reason: " " }), 400, /resize needs a reason/);
-    await rejectsStatus(k.svc.resize(A, "run-a", m.name, { reason: "" }), 400, /resize needs a reason/);
-    await rejectsStatus(k.svc.resize(A, "run-a", m.name, { type: "cx53", reason: "slow" }), 403, /does not show upgradeSuggested.*One machine per drone is the rule/);
-    await rejectsStatus(k.svc.resize(A, "run-a", m.name, { type: "cx22", reason: "smaller" }), 403, /upgradeSuggested.*resize to its own type cx43/s);
-    await rejectsStatus(k.svc.resize(A, "run-a", m.name, { type: "cx53", reason: "x", override: "yes" as unknown as boolean }), 400, /override/);
-    assert.equal(k.provider.created.length, 1);
-
-    // override with a reason: created, the reason is logged and shown
-    const o = await k.svc.resize(A, "run-b", m.name, { type: "cx22", reason: "isolated perf benchmark", override: true });
-    assert.equal(o.reused, false);
-    assert.equal(o.machine.createdBecause, "override: isolated perf benchmark");
-    assert.equal(k.ledger.machine(o.machine.name)!.createdBecause, "override: isolated perf benchmark");
-    assert.ok(k.logs.some((l) => l.includes(o.machine.name) && l.includes("because: override: isolated perf benchmark")));
-    assert.deepEqual(k.svc.list(A).machines.map((x) => [x.name, x.active, x.createdBecause]), [
-      [o.machine.name, true, "override: isolated perf benchmark"],
-      [m.name, false, "first work machine of the drone"],
-    ]);
-
-    // upgradeSuggested: no override needed
-    k.clock.t += 60 * 60_000;
-    atLimit(k, o.machine.name);
-    assert.equal(k.svc.list(A).machines[0].upgradeSuggested, true);
-    await k.svc.destroy(A, m.name);
-    const r = await k.svc.resize(A, "run-b", o.machine.name, { type: "cx53", reason: "cargo build at limit" });
-    assert.equal(r.reused, false);
-    assert.match(r.machine.createdBecause!, new RegExp(`^upgradeSuggested on ${o.machine.name}: cpu: load5 >= 8 cores for 50 min`));
-
-    // a broken machine (disk full): resize without type = a fresh one of the same type, the reason is enough
-    k.clock.t += 30 * 60_000;
-    await k.svc.destroy(A, o.machine.name);
-    const same = await k.svc.resize(A, "run-b", r.machine.name, { reason: "disk full, docker cannot start" });
-    assert.equal(same.reused, false);
-    assert.equal(same.machine.type, "cx53");
-    assert.equal(same.machine.createdBecause, `replacement of ${r.machine.name} (same type cx53): disk full, docker cannot start`);
-    assert.deepEqual(same.retiring, [r.machine.name]);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("replace race: two orchestrators resize at once -> one new machine, the other gets it (reused)", async () => {
-  const k = makeKit();
-  k.provider.createDelayMs = 30;
-  try {
-    const old = (await k.svc.create(A, "run-a", { reason: "build", agent: "s-aaaaaa" })).machine;
-    k.clock.t += 60 * 60_000;
-    atLimit(k, old.name);
-    const [a, b] = await Promise.all([
-      k.svc.resize(A, "run-a", old.name, { type: "cx53", reason: "a: at limit", agent: "s-aaaaaa" }),
-      k.svc.resize(A, "run-b", old.name, { type: "cx53", reason: "b: at limit", agent: "s-bbbbbb" }),
-    ]);
-    assert.equal(k.provider.created.length, 2, "old + exactly one new");
-    assert.equal(a.machine.name, b.machine.name);
-    assert.deepEqual([a.reused, b.reused].sort(), [false, true]);
-    const second = a.reused ? a : b;
-    assert.match(second.note, /Not created: another agent of this drone is already creating/);
-    assert.deepEqual(second.retiring, [old.name]);
-
-    // later: the second one still holds the old view (from = old) -> gets the new machine, no third
-    const c = await k.svc.resize(A, "run-c", old.name, { type: "cx53", reason: "c" });
-    assert.equal(c.reused, true);
-    assert.equal(c.machine.name, a.machine.name);
-    assert.match(c.note, new RegExp(`${old.name} was already replaced: ${a.machine.name} \\(cx53\\)`));
-    const f = await k.svc.resize(A, "run-d", old.name, { reason: "same size please", override: true });
-    assert.equal(f.reused, true);
-    assert.equal(f.machine.name, a.machine.name);
-    assert.equal(k.provider.created.length, 2);
-    // all of them are recorded as users of the new machine
-    assert.deepEqual(k.svc.list(A).machines[0].agents.sort(), ["s-aaaaaa", "s-bbbbbb"], "resize keeps the agent of the machine it came from");
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("parallel creates while the first machine is still booting -> one machine", async () => {
-  const k = makeKit();
-  k.provider.createDelayMs = 30;
-  try {
-    const rs = await Promise.all([
-      k.svc.create(A, "run-a", { reason: "a" }),
-      k.svc.create(A, "run-b", { reason: "b" }),
-      k.svc.create(A, "run-c", { reason: "c", type: "cx53" }),
-    ]);
-    assert.equal(k.provider.created.length, 1);
-    assert.equal(new Set(rs.map((r) => r.machine.name)).size, 1);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("handover: exec/list/host_status on a retiring machine carry a notice naming the new one", async () => {
-  const k = makeKit();
-  try {
-    const old = (await k.svc.create(A, "run-a", { reason: "build" })).machine;
-    assert.equal(old.active, true);
-    assert.equal(old.notice, undefined);
-    k.clock.t += 20 * 60_000;
-    const r = await k.svc.resize(A, "run-a", old.name, { type: "cx53", reason: "x", override: true });
-    const e = await k.svc.exec(A, old.name, "git -C /work/lead log -1", undefined, "lead", "run-b");
-    assert.equal(e.exitCode, 0);
-    assert.equal(e.replacedBy, r.machine.name);
-    assert.match(e.notice!, new RegExp(`^This machine is retiring; the drone's machine is now ${r.machine.name} \\(cx53\\)\\. Push your branch to it`));
-    assert.match(e.notice!, /hatchery-workdir <agent>/);
-    assert.match(e.notice!, /start them again/);
-    const fresh = await k.svc.exec(A, r.machine.name, "true");
-    assert.equal(fresh.notice, undefined);
-    const l = k.svc.list(A).machines;
-    assert.deepEqual(l.map((m) => [m.name, m.active, m.retiring, !!m.notice]), [
-      [r.machine.name, true, false, false],
-      [old.name, false, true, true],
-    ]);
-    assert.equal(l[1].replacedBy, r.machine.name);
-    const hs = await k.svc.hostStatus(A);
-    assert.equal(hs.machines[1].replacedBy, r.machine.name);
-    // the new machine is gone too: the notice says there is none
-    await k.svc.destroy(A, r.machine.name);
-    assert.match((await k.svc.exec(A, old.name, "true")).notice!, /no active work machine/);
   } finally {
     k.cleanup();
   }
@@ -774,7 +593,6 @@ async function bootingRecord(k: Kit, name: string, drone = A, minutesAgo = 1) {
     provider: "hetzner",
     drone,
     agent: "lead",
-    run: "run-0",
     type: "cx43",
     cores: 8,
     ramGb: 16,
@@ -785,7 +603,6 @@ async function bootingRecord(k: Kit, name: string, drone = A, minutesAgo = 1) {
     createdAt: new Date(at).toISOString(),
     expiresAt: new Date(at + 2 * 3_600_000).toISOString(),
     keyPath: join(k.ledger.keysDir(), name),
-    createdBecause: "first work machine of the drone",
   });
   return created.id;
 }
@@ -796,66 +613,25 @@ async function until(fn: () => boolean, ms = 2000) {
   return fn();
 }
 
-test("booting: list shows it; create after a restart waits for it and returns it (reused), no second machine", async () => {
+test("booting: list shows it; resumeBooting finishes the probe in the background", async () => {
   const k = makeKit({ deps: { resumeMinSec: 1 } });
   try {
-    await bootingRecord(k, "hc-alpha-boot1");
+    const id = await bootingRecord(k, "hc-alpha-boot1");
     const svc = new ComputeService(k.deps); // the restarted service
     const l = svc.list(A).machines[0];
     assert.equal(l.state, "booting");
     assert.equal(l.ready, false);
-    assert.equal(l.active, false);
     assert.equal(l.bootingSec, 60);
-    const r = await svc.create(A, "run-1", { reason: "again" });
-    assert.equal(r.reused, true);
-    assert.equal(r.machine.name, "hc-alpha-boot1");
-    assert.equal(r.machine.state, "ready");
-    assert.equal(r.machine.active, true);
-    assert.match(r.note!, /still booting; waited until it was ready/);
-    assert.equal(k.provider.created.length, 1, "no new machine");
-    assert.equal(svc.list(A).machines.filter((m) => m.retiring).length, 0);
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("booting: resumeBooting finishes the probe in the background; resize waits for a booting machine too", async () => {
-  const k = makeKit({ deps: { resumeMinSec: 1 } });
-  try {
-    const id = await bootingRecord(k, "hc-alpha-boot2");
-    const svc = new ComputeService(k.deps);
     assert.equal(svc.resumeBooting(), 1);
     assert.ok(await until(() => !!k.ledger.machine(id)!.readyAt), "marked ready without any request");
+    assert.equal(svc.list(A).machines[0].state, "ready");
     assert.equal(svc.resumeBooting(), 0);
-
-    await bootingRecord(k, "hc-alpha-boot3", B);
-    const svc2 = new ComputeService(k.deps);
-    const r = await svc2.resize(B, "run-b", "hc-alpha-boot3", { type: "cx53", reason: "bigger", override: true });
-    assert.equal(r.reused, true);
-    assert.equal(r.machine.name, "hc-alpha-boot3");
   } finally {
     k.cleanup();
   }
 });
 
-test("booting: an older machine that turns out ready after a newer one exists retires itself", async () => {
-  const k = makeKit({ deps: { resumeMinSec: 1 } });
-  try {
-    const newer = (await k.svc.create(A, "run-1", { reason: "second create" })).machine;
-    const oldId = await bootingRecord(k, "hc-alpha-old", A, 5);
-    const svc = new ComputeService(k.deps);
-    svc.resumeBooting();
-    assert.ok(await until(() => !!k.ledger.machine(oldId)!.readyAt));
-    assert.equal(k.ledger.machine(oldId)!.retiring, true);
-    const l = svc.list(A).machines;
-    assert.equal(l.find((m) => m.active)!.name, newer.name);
-    assert.equal(l.find((m) => m.name === "hc-alpha-old")!.state, "retiring");
-  } finally {
-    k.cleanup();
-  }
-});
-
-test("booting: the probe outlives the request; a failed resumed probe leaves the machine to the reaper", async () => {
+test("booting: a failed resumed probe leaves the machine to the reaper", async () => {
   let up = false;
   const k = makeKit({ ssh: { ready: () => up }, deps: { resumeMinSec: 0.01 } });
   try {
@@ -864,10 +640,7 @@ test("booting: the probe outlives the request; a failed resumed probe leaves the
     svc.resumeBooting();
     await new Promise((r) => setTimeout(r, 50));
     assert.equal(k.ledger.machine(id)!.destroyedAt, undefined, "not deleted by a resumed probe");
-    up = true;
-    const r = await svc.create(A, "run-1", { reason: "x" });
-    assert.equal(r.machine.name, "hc-alpha-slow");
-    assert.equal(r.reused, true);
+    assert.equal(k.ledger.machine(id)!.readyAt, undefined);
   } finally {
     k.cleanup();
   }

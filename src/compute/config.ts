@@ -2,6 +2,8 @@
  * The "compute" block of config.json plus env → ComputeConfig.
  *
  * Compute is enabled iff the block exists AND HATCHERY_HETZNER_TOKEN is set.
+ * Keys of older versions (runStaleSec, upgradeAfterMinutes, retiringMaxMinutes)
+ * are ignored.
  *
  * Error messages never contain token values.
  */
@@ -13,12 +15,12 @@ import type { ComputeConfig, Limits } from "./types.ts";
 import { loadTailnetConfig } from "./tailnet.ts";
 
 export const DEFAULT_LIMITS: Limits = {
-  dailyBudgetEur: 20,
-  maxMachines: 6,
-  // 2 = the drone's work machine plus a retiring one during a resize.
-  maxMachinesPerDrone: 2,
-  // Per machine. 16 fits the default cx53 and its fallbacks; 32 leaves room for a resize to ccx53.
-  maxCores: 32,
+  dailyBudgetEur: 50,
+  maxMachines: 16,
+  // A drone runs as many servers as its work needs, up to this many at once.
+  maxMachinesPerDrone: 8,
+  // Per machine: up to ccx63 (48 dedicated vCPU).
+  maxCores: 48,
   maxHours: 12,
   defaultHours: 10,
 };
@@ -95,11 +97,13 @@ export function loadComputeConfig(
   const limits: Limits = {
     dailyBudgetEur: num(l, "dailyBudgetEur", "limits.", DEFAULT_LIMITS.dailyBudgetEur),
     maxMachines: num(l, "maxMachines", "limits.", DEFAULT_LIMITS.maxMachines, { int: true }),
-    maxMachinesPerDrone: num(l, "maxMachinesPerDrone", "limits.", DEFAULT_LIMITS.maxMachinesPerDrone, { int: true }),
+    maxMachinesPerDrone: 0,
     maxCores: num(l, "maxCores", "limits.", DEFAULT_LIMITS.maxCores, { int: true }),
     maxHours: num(l, "maxHours", "limits.", DEFAULT_LIMITS.maxHours),
     defaultHours: 0,
   };
+  // An older config may set only maxMachines (e.g. 6): the per-drone default then follows it down.
+  limits.maxMachinesPerDrone = num(l, "maxMachinesPerDrone", "limits.", Math.min(DEFAULT_LIMITS.maxMachinesPerDrone, limits.maxMachines), { int: true });
   // An older config may set only maxHours (e.g. 8): the default then follows it down.
   limits.defaultHours = num(l, "defaultHours", "limits.", Math.min(DEFAULT_LIMITS.defaultHours, limits.maxHours));
   if (limits.defaultHours > limits.maxHours) {
@@ -117,7 +121,6 @@ export function loadComputeConfig(
 
   const hetznerToken = env.HATCHERY_HETZNER_TOKEN ?? "";
   const bootTimeoutSec = num(raw, "bootTimeoutSec", "", 600, { int: true });
-  const runStaleSec = num(raw, "runStaleSec", "", 900, { int: true });
   const reapIntervalSec = num(raw, "reapIntervalSec", "", 300, { int: true });
   if (reapIntervalSec < 10) fail(`reapIntervalSec must be >= 10 (got ${reapIntervalSec})`);
   const hourEndMinutes = num(raw, "hourEndMinutes", "", 8);
@@ -142,13 +145,10 @@ export function loadComputeConfig(
     hostId,
     limits,
     bootTimeoutSec,
-    runStaleSec,
     reapIntervalSec,
     defaultType: str(raw, "defaultType", "", DEFAULT_TYPE),
     idleMinutes: num(raw, "idleMinutes", "", 20),
     hourEndMinutes,
-    upgradeAfterMinutes: num(raw, "upgradeAfterMinutes", "", 45),
-    retiringMaxMinutes: num(raw, "retiringMaxMinutes", "", 15),
     rescueRetentionDays: num(raw, "rescueRetentionDays", "", 7),
     rescueMaxMbPerDrone: num(raw, "rescueMaxMbPerDrone", "", 2048),
     firewall: loadFirewallConfig(raw.firewall),

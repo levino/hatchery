@@ -130,14 +130,13 @@ auf dem Host.
 
 Details in [compute.mdx](./compute.mdx). Die Regeln für v2:
 
-- **Eine gemeinsame Arbeitsmaschine pro Projekt** (heute: pro Drone). Jeder Agent
-  arbeitet in seinem eigenen Verzeichnis `/work/<agent>`.
-- **Standard ist schon groß** (cx53, 16 vCPU / 32 GB; seit 2026-12-09, vorher cx43). Vergrößert
-  wird per `resize` erst bei `upgradeSuggested`: Speicherdruck (OOM-Kill oder zweimal ≥ 90 %
-  Speicher) sofort, CPU erst nach **mindestens 45 Minuten am Limit**. Kein Ausweichen auf
-  kleinere Typen: Rückfall nur auf `cpx51`/`ccx33` (ebenfalls 32 GB).
-- **Gelöscht wird nur**, wenn die Maschine **mindestens 20 Minuten untätig** ist **und**
-  die bezahlte Hetzner-Stunde **in höchstens 8 Minuten endet**. Hetzner rechnet pro
+- **Der Agent verwaltet seine Maschinen selbst** (seit 2026-12-10): `create`, `list`,
+  `destroy`, root per ssh, bis zu 8 gleichzeitig pro Drone/Umgebung. Keine gemeinsame
+  Maschine, kein Resize, keine Begründungspflicht. `/work/<agent>` ist nur noch Konvention.
+- **Standard ist cx53** (16 vCPU / 32 GB). Ohne genannten Typ Rückfall nur auf
+  `cpx51`/`ccx33` (ebenfalls 32 GB), nie kleiner.
+- **Vergessene Maschinen räumt der Host auf**: mindestens 20 Minuten untätig **und**
+  die bezahlte Hetzner-Stunde endet in höchstens 8 Minuten, oder die Drone läuft nicht mehr. Hetzner rechnet pro
   angefangener Stunde ab, früheres Löschen spart nichts.
 - Budgetgrenzen setzt der Server durch, nicht der Prompt.
 - Ungesicherte Arbeit wird vor dem Löschen als kleines `git bundle` auf den Host
@@ -319,7 +318,6 @@ repos:
   - controrg/contro-debate-prototype
 maschine:
   typ: cx53          # Start (16 vCPU / 32 GB)
-  max_typ: ccx43     # resize nur bei upgradeSuggested
 devcontainer: agent  # Agents entscheiden, ob devcontainer up auf der Maschine
 android: offen       # siehe Abschnitt Android
 ---
@@ -384,7 +382,8 @@ Schritt für Schritt, Projekt für Projekt. Bestehende Drones laufen weiter, bis
 Projekt umgezogen ist; danach werden sie weggeworfen.
 
 1. **Compute umbauen** (gebaut): eine Maschine pro Projekt, `/work/<agent>`,
-   klein starten, Resize nach Dauerlast, Löschen am Stundenende, Budget, Rescue-Bundles.
+   Löschen am Stundenende, Budget, Rescue-Bundles; seit 2026-12-10 verwaltet der Agent
+   seine Maschinen selbst (bis zu 8).
 2. **Umgebungs-Image**, `hatchery env create <projekt>` und das Format der
    Projektbeschreibung (gebaut, lokal Ende-zu-Ende getestet).
 3. **Credential-Weiterleitung per SSH** auf die Maschinen (gebaut, lokal Ende-zu-Ende
@@ -408,13 +407,10 @@ Projekt umgezogen ist; danach werden sie weggeworfen.
   Plattenquote pro Umgebung (z. B. 5 bis 10 GB)?
 - **Zugang für Levin**: Bleibt SSH in die Umgebung über das Tailnet wie heute bei den
   Drones, inklusive VS Code Remote?
-- **Mehrere Agents, eine Maschine**: entschieden und gebaut. Eine Maschine pro Umgebung ist
-  die Regel, auch bei mehreren Claude-Sitzungen. Jede Sitzung hat ihren eigenen Namen
-  (`s-<6 Zeichen>` oder `HATCHERY_AGENT_NAME`) und Ordner; `hatchery-workdir` vergibt pro
-  Ordner einen Portbereich (`PORT_BASE` = 20000 + 100 × Index) und
-  `COMPOSE_PROJECT_NAME`. Neue Maschine nur per Resize, mit Begründung und
-  `upgradeSuggested` oder ausdrücklichem `override` (gleicher Typ: Ersatz einer kaputten Maschine); gleichzeitige Resizes ergeben eine
-  Maschine. Siehe [hatchery-compute, Several orchestrators](./compute.mdx).
+- **Mehrere Agents, mehrere Maschinen**: entschieden (2026-12-10). Jede Sitzung mietet
+  selbst so viele Maschinen, wie sie braucht (Grenzen: 8 pro Drone, Tagesbudget). Wer eine
+  Maschine teilt, nutzt `hatchery-workdir` (eigener Ordner, Portbereich,
+  `COMPOSE_PROJECT_NAME`). Siehe [hatchery-compute](./compute.mdx).
 - **Wohin mit Hermes-Agenten** (Uschi, Bob)? Sie laufen heute auch auf dem Host.
 
 ## Umsetzung (Schritte 2 bis 4)
@@ -504,7 +500,7 @@ Tailnet-Block nimmt sie den gemeinsamen Drone-Key (dann ohne Projekt-Tag).
     <tr><td>Parallele Sitzungen, Widerruf am Sitzungsende (Fake-GitHub-API)</td><td><code>tests/env/run-e2e.sh</code>, <code>src/creds/server.test.ts</code></td></tr>
     <tr><td>Pre-Auth-Key ephemer, einmal nutzbar, getaggt; Beitritt mit den cloud-init-Befehlen; Knoten beim Löschen weg</td><td><code>tests/compute/run-headscale-live.sh</code> (lokales Headscale v0.29.3), <code>src/compute/tailnet.test.ts</code></td></tr>
     <tr><td>Umgebung im Tailnet mit Projekt-Tag</td><td><code>tests/env/run-e2e.sh</code></td></tr>
-    <tr><td>Mehrere Sitzungen, eine Maschine: eigene Namen, Begründungspflicht, ein Resize bei Gleichzeitigkeit, Übergabe-Hinweis</td><td><code>src/compute/service.test.ts</code>, <code>features/hatchery/hatchery-compute-mcp.test.mjs</code></td></tr>
+    <tr><td>Mehrere Sitzungen und Maschinen: eigene Namen, jedes create eine neue Maschine, Namens-Label, Grenzen pro Drone</td><td><code>src/compute/service.test.ts</code>, <code>features/hatchery/hatchery-compute-mcp.test.mjs</code></td></tr>
     <tr><td>Portbereich und Compose-Projekt pro Ordner, auch bei gleichzeitigen Aufrufen; <code>forward</code> erreichbar auf 0.0.0.0, Neustart nach Abbruch, Stop</td><td><code>tests/compute/run-ssh-live.sh</code>, <code>src/compute/cloudinit.test.ts</code>, Shim-Test (Fake-ssh)</td></tr>
     <tr><td>Echte Hetzner-Maschine mit cloud-init, echtes GitHub, Previews von Levins Geräten über <code>forward</code> (optional echtes Headscale mit ACLs)</td><td>offen: braucht einen Live-Lauf</td></tr>
   </tbody>

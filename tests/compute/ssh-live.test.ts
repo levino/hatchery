@@ -209,7 +209,7 @@ describe("ssh live", { skip: !live && "set HATCHERY_LIVE_SSH=1" }, () => {
     const dir = mkdtempSync(join(tmpdir(), "hc-fwd-"));
     const sock = join(dir, "compute.sock");
     const name = "hc-live-fwd";
-    const machine = { name, type: "cx43", ip: host, sshUser: "root", privateKey: readFileSync(keyPath, "utf8"), active: true, retiring: false };
+    const machine = { name, type: "cx43", ip: host, sshUser: "root", privateKey: readFileSync(keyPath, "utf8"), ready: true, state: "ready" };
     const api = createServer((req, res) => {
       req.resume();
       req.on("end", () => {

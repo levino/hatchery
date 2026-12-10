@@ -155,7 +155,7 @@ test("service: machine joins with a minted key, tailnet host in view/list, node 
   const f = fakeTailnet();
   const k = makeKit({ deps: { tailnet: f.t } });
   try {
-    const { machine } = await k.svc.create("hatchery-org-alpha", "run-1", { type: "cx43", reason: "tests" });
+    const { machine } = await k.svc.create("hatchery-org-alpha", { type: "cx43", reason: "tests" });
     assert.deepEqual(f.minted, [{ drone: "hatchery-org-alpha", name: machine.name }]);
     assert.equal(machine.tailnetHost, `${machine.name}.levinkeller.local`);
     const userData = k.provider.created[0].userData;
@@ -178,7 +178,7 @@ test("service: headscale refusal fails create with 502 and a hint, nothing creat
   const f = fakeTailnet({ fail: true });
   const k = makeKit({ deps: { tailnet: f.t } });
   try {
-    await assert.rejects(k.svc.create("hatchery-org-alpha", "run-1", { type: "cx43", reason: "tests" }), (e: unknown) => {
+    await assert.rejects(k.svc.create("hatchery-org-alpha", { type: "cx43", reason: "tests" }), (e: unknown) => {
       assert.ok(e instanceof RequestError);
       assert.equal(e.status, 502);
       assert.match(e.message, /tagOwners/);
@@ -188,7 +188,7 @@ test("service: headscale refusal fails create with 502 and a hint, nothing creat
     assert.equal(k.ledger.live().length, 0);
     // the reservation was freed: a later create works
     const ok = makeKit({ deps: { tailnet: fakeTailnet().t } });
-    await ok.svc.create("hatchery-org-alpha", "run-1", { type: "cx43", reason: "tests" });
+    await ok.svc.create("hatchery-org-alpha", { type: "cx43", reason: "tests" });
     ok.cleanup();
   } finally {
     k.cleanup();
@@ -199,7 +199,7 @@ test("service: envs get a readable machine name", async () => {
   const k = makeKit();
   try {
     k.running.push("hatchery-env-contro");
-    const { machine } = await k.svc.create("hatchery-env-contro", "run-9", { type: "cx43", reason: "tests" });
+    const { machine } = await k.svc.create("hatchery-env-contro", { type: "cx43", reason: "tests" });
     assert.match(machine.name, /^hc-contro-/);
   } finally {
     k.cleanup();

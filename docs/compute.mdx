@@ -1,15 +1,15 @@
 # hatchery-compute
 
-Each drone gets **one shared work machine** (Hetzner Cloud) for the heavy part of
-its work — dependency installs, builds, test suites, `docker compose`, Postgres
-stacks. All agents of the drone use it — also several independent Claude sessions
-(orchestrators) at once — each in its own folder `/work/<agent>` with its own port
-range and compose project. Code is edited in the drone's worktrees; the work machine
-installs, builds and tests. It starts small, is replaced by a bigger one only when it
-has been at its limit for a long time (or someone overrides that with a logged
-reason), and is deleted when idle at the end of a paid hour. No warm pools, no slots.
-Services on it are reached through `forward` (an `ssh -L` from the drone); the
-machine itself is not in the tailnet unless the host opts in. Issue: levino/hatchery#10.
+A drone rents its **own servers** (Hetzner Cloud) for the heavy part of its work —
+dependency installs, builds, test suites, `docker compose`, Postgres stacks, emulators.
+The agent decides: `create` gives it a new machine with root ssh, `destroy` gives it
+back, `list` shows what it has. Up to `maxMachinesPerDrone` (8) at once. Code is edited
+in the drone's worktrees and pushed to the machines over ssh. The host holds the provider
+token and enforces only hard guardrails: machines per drone and in total, a daily budget,
+a core limit per machine, a maximum lifetime, a firewall, and cleanup of machines that
+were forgotten (idle at the end of a paid hour, drone gone). Services on a machine are
+reached through `forward` (an `ssh -L` from the drone); the machine itself is not in the
+tailnet unless the host opts in. Issue: levino/hatchery#10.
 
 <figure style={{margin: "1.5rem 0"}}>
   <svg viewBox="0 0 860 335" role="img" aria-label="Architecture: drone, host creds-service, Hetzner" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
@@ -43,7 +43,7 @@ machine itself is not in the tailnet unless the host opts in. Issue: levino/hatc
     <text x="430" y="234" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"_management.sock"}</text>
     <text x="430" y="252" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"hatchery compute (host CLI)"}</text>
     <rect x="640" y="200" width="180" height="56" rx="6" style={{fill: "rgba(127,127,127,0.10)", stroke: "#7c8794"}} />
-    <text x="730" y="224" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"work machine (1 per drone)"}</text>
+    <text x="730" y="224" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"machines (up to 8 per drone)"}</text>
     <text x="730" y="242" textAnchor="middle" style={{fill: "currentColor", fontSize: 11, opacity: 0.8}}>{"root ssh, Docker, /work/<agent>"}</text>
     <line x1="220" y1="88" x2="336" y2="88" markerEnd="url(#arch-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="278" y="80" textAnchor="middle" style={{fill: "currentColor", fontSize: 11}}>{"compute.sock"}</text>
@@ -82,132 +82,41 @@ adds a `Host hc-…` block to `~/.ssh/hatchery-compute/config` and puts
 `DOCKER_HOST=ssh://hc-…` just work. The private key is stripped from what the model sees.
 Machine names already start with `hc-`, so the alias is the machine name itself.
 
-## One work machine per drone
+## The drone manages its own machines
 
-- **Ownership is the drone.** `create` hands out the drone's
-  current work machine — live, ready, not retiring — with `reused: true` instead of
-  creating one; parallel creates of one drone wait for the same machine. Only if the
-  drone has none is a machine created, of type `type` or, if omitted,
-  `compute.defaultType` (default `cx53`: 16 shared vCPU, 32 GB, about €0.056/h — already
-  large; agents are told not to start smaller). `create` has no way to get a second machine:
-  `force_new`, `override` and `from` are gone (400 that points to `resize`).
-  On reuse `type` and `max_hours` are ignored (the answer says so in `note`).
-- **Per-agent folders.** `/work` is a plain directory. Every agent works in
-  `/work/<agent>`: `hatchery-workdir <agent>` (installed by cloud-init in
-  `/usr/local/bin`) creates it as a git repo with
+- **`create` is always a new machine**, of type `type` or, if omitted,
+  `compute.defaultType` (default `cx53`: 16 shared vCPU, 32 GB, about €0.056/h). Optional
+  `name` (`[a-z0-9-]`, max 20) makes the machine `hc-<drone>-<name>` instead of a random
+  suffix — a live machine with that name is a 409; optional `purpose` (max 500 chars) is
+  shown in `list` and the host log (`reason` is still accepted as an alias for old shims).
+  The answer carries `name`, `sshAlias`, ip, type, cores/RAM and `eurPerHour`.
+- **No gating.** There is no shared-machine rule, no reuse, no resize, no upgrade hint,
+  no override or reason requirement. The agent is root on its machines and decides how
+  many it needs and how big (within the limits below). `POST /machines/:name/resize`
+  answers 410 for old shims: create a machine of the size you need instead.
+- **Several sessions of one drone** see each other's machines in `list` (with `agent`,
+  the session that created it, and `purpose`). The shim gives every session an agent name
+  (`HATCHERY_AGENT_NAME` or `s-<6 hex>`); it is sent with `create` and is the default
+  folder name for the optional `/work/<agent>` convention.
+- **`/work/<agent>` is a convention, not a rule.** `hatchery-workdir <name>` (installed by
+  cloud-init in `/usr/local/bin`) creates `/work/<name>` as a git repo with
   `receive.denyCurrentBranch=updateInstead` and prints the path (idempotent), so
-  `git push --no-verify hc-…:/work/<agent> HEAD:refs/heads/main` from the drone updates the checkout there.
-  It also writes the folder's `.hatchery-env` (port range, compose project; see
-  "Several orchestrators"). `exec` with `workdir` runs in `/work/<workdir>`, creates it
-  the same way if missing (or if it has no `.hatchery-env` yet) and sources `.hatchery-env`.
-  Machines from before this change still have `/work` itself as a repo; pushing
-  there keeps working and the rescue handles both layouts.
-- **Edit in the drone, build on the machine.** The orchestration host has little disk
-  and CPU (one drone's worktrees once held 170 GB of `target/`, `node_modules` and
-  test-runner temp). The skill's main rule: edit code in the worktree, push the branch,
-  run `pnpm install`, `cargo build` and test suites on the work machine. Artifacts die
-  with the machine; results and commits are fetched back promptly.
-- **Grow on evidence.** The service samples the machine's load every 5 minutes.
-  `list` shows `upgradeSuggested` with an `upgradeReason` and a `suggestedType`:
-  - **memory, at once:** a sample shows a new OOM kill (`memory: N process(es) OOM-killed
-    in the last 60 min`), or `memUsedPct` ≥ 90 in two consecutive samples (`memory:
-    memUsedPct >= 90 for ~N min (…)`); `suggestedType` then has more RAM;
-  - **cpu, after `upgradeAfterMinutes` (45):** load5 ≥ cores the whole time (`cpu: load5 >=
-    C cores for N min`); `suggestedType` then has more cores.
-  Path: `cx53` (default) → `ccx43` (16 dedicated vCPU, 64 GB) → `ccx53`; the fallback types
-  `cpx51`/`ccx33` also move up to `ccx43`.
-- **`resize`** creates the bigger machine (it becomes the work machine) and marks the
-  old one `retiring`: still reachable, no longer handed out by `create`, deleted by the
-  reaper as soon as it is idle — no SSH session in a sample, after a 3-minute grace — and
-  at the latest `retiringMaxMinutes` (15) after it retired, whatever its paid hour (rescue
-  first). Nothing is copied — every agent pushes
-  its branch to the new machine. Old and new together need `maxMachinesPerDrone` ≥ 2
-  (the default). It needs a `reason`; a different type is refused unless the current
-  machine shows `upgradeSuggested` or the caller passes `override: true` — see "Several
-  orchestrators". `resize` without `type` (or with the current type) is the way to replace a
-  **broken** machine (disk full, unreachable) by a fresh one of the same size: allowed with
-  the reason alone, recorded as `createdBecause: "replacement of <old> (same type T): <reason>"`.
-  The skill limits it to broken machines.
-- **Billing per started hour.** Hetzner bills every started hour, so a machine is never
-  deleted early in its paid hour for being idle: the reaper deletes it when it has been
-  idle for `idleMinutes` (20) **and** at most `hourEndMinutes` (8) of its current paid hour
-  are left. `destroy` still deletes at once, but the tool description and the skill tell
-  agents not to destroy the shared machine unless they are the lead and the work is done.
-
-## Several orchestrators
-
-A drone (or environment) may run several independent Claude Code sessions at once, each
-with its own MCP shim process. They share **one** work machine — that is the rule; a
-second machine needs a reason that holds up.
-
-**Names.** The shim gives every session its own agent name: `HATCHERY_AGENT_NAME` if
-it is set (and a valid folder name), else `s-` plus the first six hex characters of the
-session's run id, e.g. `s-1a2b3c`. `create` sends it as `agent` when the caller gives
-none, so two sessions never share `/work/<agent>` by accident. Tool results show it as
-`yourFolder` (and `list` as `yourAgentName`); the machine's `howToUse` and every notice
-use the real folder instead of `/work/<agent>`. Sub-agents of a session use
-`<name>-<sub>`. `hatchery-compute-mcp --agent-name` prints the name a new process
-would get from the environment.
-
-**Justified replacement only.** `resize` is the only way to another machine and replaces the
-work machine for every agent of the drone. It requires a non-empty `reason` (400 otherwise).
-For a different type the service refuses it with 403 (`LimitError`, the message gives the current load and
-says why) unless the current work machine shows `upgradeSuggested` or the caller passes
-`override: true`. Every machine records why it exists as `createdBecause` — "first work
-machine of the drone", "no active work machine", "upgradeSuggested on &lt;old&gt;:
-&lt;upgradeReason&gt;", "override: &lt;reason&gt;" or "replacement of &lt;old&gt; (same type
-T): &lt;reason&gt;" — in the ledger, in the host log line
-("because: …") and in `list`. `maxMachinesPerDrone` still applies on top.
-
-**One new machine per decision.** Two sessions that hit the limit at the same moment
-both call `resize`. The decision is made inside the service mutex, per drone:
-
-1. If a replacement for this drone is already being created, the caller waits for it and
-   gets it back with `reused: true` and a note — no second create.
-2. Otherwise, if the caller's view `from` (the machine it last saw as active) is no
-   longer the work machine, the current work machine is returned (`reused: true`):
-   someone else already replaced it. `resize` always has a view — the machine in its
-   path; the shim sends the active machine the session last saw in `list`/`create`/
-   `resize` (or one an exec notice pointed to) when the caller names none.
-3. Without `from` (an old shim, a direct socket call), a work machine younger than 10
-   minutes counts as "created after the caller looked" and is returned likewise.
-4. Only then are `upgradeSuggested`/`override` checked and a new machine created.
-
-**Handover.** A retiring machine keeps working: `exec` on it succeeds, but the result
-carries `replacedBy` and a `notice` — "This machine is retiring; the drone's machine is
-now &lt;new&gt; (&lt;type&gt;). Push your branch to it: …" (or, while no new machine is
-ready yet, that a replacement may still be booting). `list` and `host_status` carry the
-same fields on retiring machines and mark the current one with `active: true`. The shim
-puts any `notice` first in the tool result (`NOTICE: …`), adds the session's own folder,
-and names the session's port forwards that still point at the old machine.
-
-**No collisions on the shared machine.** `hatchery-workdir <name>` gives each folder its
-own share of the machine and writes it to `/work/<name>/.hatchery-env`:
-
-- `PORT_BASE` = 20000 + 100 × index and `PORT_MAX` = `PORT_BASE` + 99. The index is
-  allocated once per name in `/work/.hatchery-ports` (one `<name> <index>` line each,
-  smallest free index first) while holding `flock` on `/work/.hatchery-ports.lock`, so
-  concurrent calls never hand out a range twice and a name keeps its range. At most 455
-  folders fit below port 65536.
-- `COMPOSE_PROJECT_NAME` = the folder name, lowercased, `.` replaced by `-`, so
-  `docker compose` prefixes containers, networks and volumes per folder.
-- `HATCHERY_WORKDIR` = the folder.
-
-The file is listed in the repo's `.git/info/exclude`, so it never makes the checkout
-dirty (pushes with `updateInstead` keep working, the rescue does not bundle it). `exec`
-with `workdir` sources it; from Bash it is `cd /work/<name> && . ./.hatchery-env`. The
-skill tells agents to use only `$PORT_BASE`..`$PORT_MAX`, never fixed ports, and to
-prefix any Docker container, network or volume they name by hand with the folder name.
-
-**Coordination.** `list` is the shared picture: `agents` (who used the machine in the last
-15 minutes), `workDirs` (whose folders are on it), the load fields, `createdBecause`. The
-skill's rules: one machine per drone; don't create or resize without need; a resize
-moves everybody, so state the reason; never touch another session's folder, containers
-or processes.
+  `git push --no-verify hc-…:/work/<name> HEAD:refs/heads/main` from the drone updates the
+  checkout there. It writes `/work/<name>/.hatchery-env` (git-excluded) with
+  `PORT_BASE`..`PORT_MAX` (20000 + 100 × index, allocated under `flock` in
+  `/work/.hatchery-ports`), `COMPOSE_PROJECT_NAME` and `HATCHERY_WORKDIR`, useful when
+  several agents share one machine. `exec` with `workdir` creates and uses such a folder
+  and sources `.hatchery-env`.
+- **Edit in the drone, build on a machine.** The orchestration host has little disk and CPU
+  (one drone's worktrees once held 170 GB of `target/`, `node_modules` and test-runner temp).
+- **Billing per started hour.** Hetzner bills every started hour. The skill tells agents to
+  reuse a running machine rather than churn, that destroying early in an hour saves
+  nothing, and not to leave machines idle overnight. The reaper cleans up what is
+  forgotten (see Cleanup).
 
 ## Port forwarding (`forward`)
 
-The drone (or environment) is in the tailnet, the work machine need not be. To show the
+The drone (or environment) is in the tailnet, the machines are not. To show the
 user a dev server or preview, the shim's `forward` tool runs, from the drone,
 
 ```sh
@@ -225,13 +134,11 @@ iOS treats `*.local` as mDNS and cannot open `<drone>.levinkeller.local`.
 `hatchery-workers` (see "Worker firewall" below), which lets only ssh and ping from the
 hatchery host in.
 
-- `{action: "start", port?, machine?, remote_port?}`: `machine` defaults to the active
-  machine the session last saw; `port` to the first port of the session's range that is
-  not forwarded yet (`$PORT_BASE`, read through `exec` from its `.hatchery-env`);
-  `remote_port` to `port`. Refused: ports below 1024, a port that is already forwarded,
-  a port something in the drone already listens on (the error suggests the range), and
-  retiring machines (the error names the active one). The call returns once the local
-  port answers (or the tunnel is still retrying, `state: "starting"`).
+- `{action: "start", port, machine?, remote_port?}`: `port` is required; `machine`
+  defaults to the drone's only machine (with several, it must be named); `remote_port` to
+  `port`. Refused: ports below 1024, a port that is already forwarded, and a port
+  something in the drone already listens on. The call returns once the local port
+  answers (or the tunnel is still retrying, `state: "starting"`).
 - `{action: "list"}`: every forward with `url`, `running` (supervisor), `sshUp`,
   `restarts`, `lastError`; dead entries (e.g. after a drone restart) are pruned and shown
   as `removed`.
@@ -243,11 +150,10 @@ forward lives as long as the drone, not as long as the session that started it. 
 restarts ssh when it exits (backoff 1 s doubling to 30 s, reset after a minute up) and
 stops by itself — removing its entry, with the reason in
 `~/.ssh/hatchery-compute/forward-<port>.log` — when the machine's ssh config entry is
-gone (the shim forgot the machine) or `GET /machines` no longer lists it or lists it as
-retiring (checked every 60 s). State: `~/.ssh/hatchery-compute/forwards.json` (port,
+gone (the shim forgot the machine) or `GET /machines` no longer lists it (checked every
+60 s). State: `~/.ssh/hatchery-compute/forwards.json` (port,
 machine, remote port, supervisor and ssh pid, restarts), written under a lock directory.
-After a resize the notice tells the agent to start its forwards again on the new machine;
-the host side knows nothing about forwards.
+The host side knows nothing about forwards.
 
 To look at such a forward in real iOS Safari, `ssh ios-dev hatchery-sim open <urlIp>` (docs/devices.mdx, opt-in per
 drone) opens it on the iOS simulator VM; given a `*.local` URL, `hatchery-sim` resolves the name on the VM and
@@ -286,7 +192,8 @@ The reaper samples every live, ready machine once per cycle (5 min) over SSH:
 is a per-connection `sshd`/`sshd-session` and which are no sshd themselves: a shell, an exec, sftp, `docker
 system dial-stdio`; a port forward, `ssh -N`, runs nothing and does not count), the kernel's
 `oom_kill` counter and the folders in `/work`. The last 24 samples (2 h) are kept in the
-ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machine:
+ledger. All of it is information for the agent; nothing is gated on it. `GET /machines`
+and `GET /host_status` (field `machines`) show per machine:
 
 <table>
   <thead>
@@ -296,33 +203,26 @@ ledger. `GET /machines` and `GET /host_status` (field `machines`) show per machi
     <tr><td><code>cores, load1, load5, load15</code></td><td>from the newest sample (<code>null</code> before the first one, see <code>sampledAt</code>)</td></tr>
     <tr><td><code>sampleAgeSec</code></td><td>seconds since the newest sample (<code>null</code> before the first). <code>GET /host_status</code> first takes a fresh sample of every ready machine whose newest one is older than 60 s (in parallel; a sample less than 4 min after the previous one replaces it, so the 2-h history keeps its spacing)</td></tr>
     <tr><td><code>loadAvg60m</code></td><td>mean load5 of the samples of the last 60 min</td></tr>
-    <tr><td><code>atLimitMinutes</code></td><td>how long load5 ≥ cores has held without a break: from the first of the consecutive at-limit samples to the newest, + 5 (load5 covers the 5 min before a sample). 0 if the newest sample is below the limit or older than 15 min; a gap of more than 15 min between samples breaks the streak</td></tr>
     <tr><td><code>memUsedPct, oomKills60m, sshSessions</code></td><td>memory in use (total − available), OOM kills in the last 60 min, SSH sessions running something other than the sampler (port forwards excluded)</td></tr>
     <tr><td><code>paidUntil, minutesLeftInPaidHour</code></td><td><code>createdAt</code> + billed (started) hours, and the minutes until then</td></tr>
     <tr><td><code>idleMinutes</code></td><td>whole minutes since the machine was last <em>busy</em>: a create/exec through the service (start and end of an exec), or a sample with load1 ≥ 0.2 × cores or with an SSH session other than the sampler's that runs something (an agent's <code>ssh</code>, a running exec, a <code>DOCKER_HOST=ssh://</code> command). A <code>forward</code> (<code>ssh -N</code>) does not count: a forgotten forward must not keep the machine alive until it expires. Before the first of those: since <code>readyAt</code></td></tr>
-    <tr><td><code>agents</code></td><td>agents (runs) that got the machine from <code>create</code> or ran <code>exec</code> on it in the last 15 min (name from <code>agent</code>, else the exec <code>workdir</code>, else <code>run-…</code>). Plain <code>ssh</code> from Bash is not attributed</td></tr>
     <tr><td><code>workDirs</code></td><td>folders in <code>/work</code> at the last sample</td></tr>
-    <tr><td><code>workDirUse</code></td><td>per folder, newest first: <code>lastUsedAt</code> and <code>lastUsedBy</code>, from <code>/work/&lt;folder&gt;/.hatchery-used</code> (git-excluded), written by <code>hatchery-workdir</code> (also when an agent runs it over plain ssh) and by every <code>exec</code> with that <code>workdir</code>; the sampler reports its mtime. A use newer than the last one also registers the folder's agent in <code>agents</code> (run <code>workdir:&lt;folder&gt;</code>), so agents that only use ssh show up without an exec</td></tr>
-    <tr><td><code>upgradeSuggested, upgradeReason, suggestedType</code></td><td><code>atLimitMinutes ≥ upgradeAfterMinutes</code> or <code>oomKills60m ≥ 2</code>; next type on the path above that is offered</td></tr>
-    <tr><td><code>retiring</code></td><td>replaced by a newer machine; deleted once idle (no SSH session), at the latest 15 min after it retired</td></tr>
-    <tr><td><code>active</code></td><td>the drone's current work machine (live, ready, not retiring, newest) — the one <code>create</code> hands out</td></tr>
-    <tr><td><code>createdBecause</code></td><td>why the machine exists (first machine, no active machine, <code>upgradeSuggested on …</code>, <code>override: &lt;reason&gt;</code>)</td></tr>
-    <tr><td><code>notice, replacedBy</code></td><td>only on retiring machines: where the drone's work moved, and what to do (see "Several orchestrators")</td></tr>
+    <tr><td><code>eurPerHour, purpose, agent</code></td><td>price per started hour, the optional purpose given to <code>create</code>, and the session that created it</td></tr>
   </tbody>
 </table>
 
 ## Socket API (`/var/run/hatchery-sockets/compute.sock` in the drone)
 
-All bodies JSON (max 64 KiB, else 413). Every request carries `X-Hatchery-Run: <session-id>`
-(the MCP shim generates one per process); it is required for `POST /machines` and
-`POST /heartbeat` (400 without), and any request that carries it counts as a heartbeat.
-A run id belongs to the first drone that used it (409 from any other drone).
+All bodies JSON (max 64 KiB, else 413). No session header is needed (older shims still
+send `X-Hatchery-Run`; it is ignored, and `POST /heartbeat` is a no-op that answers `{ ok }`).
 Errors: `{ "error": "..." }` with 400/403/404/405/409/413/500/502/503/504;
-403 = a limit refused, the message says which and what to do (ask the lead) — including
-`resize` to another type without `upgradeSuggested` or `override`, a Hetzner project limit on a
+403 = a limit refused, the message says which (machines per drone or in total, budget,
+maxCores, maxHours) — including a Hetzner project limit on a
 type the caller named (`resource_limit_exceeded`, `server_limit_exceeded`, any `*_limit_exceeded`;
 message names the code, "ask Levin to raise it in the Hetzner console"), and the default chain
 failing completely (below; never a smaller machine);
+409 = a live machine with that `name` exists, or exec on a machine that is not ready;
+410 = `resize` (gone: create a machine of the size you need);
 404 = not this drone's machine (other drones' names are never revealed);
 502 = the provider refused (message redacted, no tokens);
 503 = no capacity anywhere for a type the caller named (nothing is left behind) — pick another offer;
@@ -334,21 +234,18 @@ failing completely (below; never a smaller machine);
     <tr><th>Method &amp; path</th><th>Body / query</th><th>Returns</th></tr>
   </thead>
   <tbody>
-    <tr><td><code>POST /heartbeat</code></td><td>–</td><td><code>{"{ ok }"}</code></td></tr>
     <tr><td><code>GET /host_status</code></td><td>–</td><td><code>{"{ load1, load5, cores, freeCores, diskFreeGb, diskTotalGb, memFreeGb, runningDrones, liveMachines, machines, spentTodayEur, budgetLeftEur }"}</code>; <code>machines</code> = this drone's machines with the load/billing/idle view (no keys)</td></tr>
     <tr><td><code>GET /offers</code></td><td>–</td><td><code>{"{ offers: Offer[] (only types within limits), limits, providerLimit?, providerLimits? }"}</code>; <code>Offer.locations</code> = where the type can be created, <code>overCoreLimit: true</code> = refused for the project limit before, or larger than the core headroom learned from it (below; per vCPU kind in <code>providerLimits</code>, <code>providerLimit</code> = the newest). Hetzner types that are deprecated for the configured location (per <code>server_types[].locations[]</code>; such types are still priced but fail with 422) or have less than 40 GB disk (the <code>docker-ce</code> image needs 40 GB) are never offered</td></tr>
-    <tr><td><code>POST /machines</code></td><td><code>{"{ reason, type?, max_hours?, agent? }"}</code></td><td><code>{"{ machine, reused, note? }"}</code>: the drone's work machine if it has one; if one is still booting (even one whose create request died), waits for it and returns it (<code>reused: true</code>); else a new one after it is ready (<code>note</code> = <code>placementNote</code> of a fallback, if any). <code>force_new</code>/<code>override</code>/<code>from</code> = 400 (use resize)</td></tr>
-    <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[] }"}</code> own drone only, work machine first, then retiring ones</td></tr>
+    <tr><td><code>POST /machines</code></td><td><code>{"{ type?, name?, purpose?, max_hours?, agent? }"}</code></td><td><code>{"{ machine, note? }"}</code>: always a new machine, after it is ready (<code>note</code> = <code>placementNote</code> of a fallback, if any). <code>reason</code> is accepted as an alias of <code>purpose</code></td></tr>
+    <tr><td><code>GET /machines</code></td><td>–</td><td><code>{"{ machines: Machine[], maxMachinesPerDrone }"}</code> own drone only, oldest first</td></tr>
     <tr><td><code>DELETE /machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>, deletes at once</td></tr>
-    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec?, background?, log_name? }"}</code></td><td><code>{"{ exitCode, stdout, stderr, notice?, replacedBy? }"}</code> (each capped at 64 KiB, tail kept; <code>notice</code> on a retiring machine); with <code>background: true</code> also <code>{"{ background, pid, log, hint }"}</code>, at once</td></tr>
-    <tr><td><code>POST /machines/:name/resize</code></td><td><code>{"{ type, reason, override? }"}</code></td><td><code>{"{ machine, reused, retiring, note }"}</code>: the new work machine (or, <code>reused: true</code>, the one another agent already made); <code>retiring</code> = the drone's machines now retiring. Without the run header the old machine's run is used</td></tr>
+    <tr><td><code>POST /machines/:name/exec</code></td><td><code>{"{ command, workdir?, timeout_sec?, background?, log_name? }"}</code></td><td><code>{"{ exitCode, stdout, stderr }"}</code> (each capped at 64 KiB, tail kept); with <code>background: true</code> also <code>{"{ background, pid, log, hint }"}</code>, at once</td></tr>
   </tbody>
 </table>
 
-`Machine` = `{ name, type, cores, ramGb, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, reason, createdAt, expiresAt, ready, state, bootingSec?, location, placementNote?, costEur, active, createdBecause?, notice?, replacedBy? }`
+`Machine` = `{ name, type, cores, ramGb, eurPerHour, ip, sshUser: "root", privateKey, keyFile, sshCommand, dockerHost, agent, purpose, createdAt, expiresAt, ready, state, bootingSec?, location, placementNote?, costEur }`
 plus the fields of the load/billing/idle view above. `state` is `booting` (created, readiness
-probe still running), `ready` or `retiring`; the shim shows a booting machine with a
-"do not create another" notice.
+probe still running) or `ready`.
 `sshCommand` expects the private key at `keyFile` (`~/.ssh/hatchery-compute/<name>`), where the shim stores it.
 `exec`: `timeout_sec` default 600, max 3600 (400 above); 409 while the machine is not ready;
 `workdir` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` (400 otherwise). With `workdir` the
@@ -361,33 +258,29 @@ is dropped. `background: true` starts the command with `setsid nohup sh -c … <
 output appended to `/work/<workdir>/.hatchery-logs/<log_name>.log` (git-excluded; without
 workdir `/var/log/hatchery/`), `log_name` default `bg-<timestamp>`, and returns its pid
 (own process group: `kill -- -<pid>` stops all of it).
-`resize`: 400 without `reason` or if the machine already has that type; 403 without
-`upgradeSuggested`/`override`; if the new machine does not come up it is deleted and
-nothing retires (callers that waited for it get the error too).
 
 ### MCP tools
 
 The drone-side shim (`/usr/local/bin/hatchery-compute-mcp`, source
-`features/hatchery/hatchery-compute-mcp.mjs`, version 1.15.0 with the feature) maps one tool
-to each endpoint: `host_status`, `offers`, `create` (`type`, `max_hours`), `list`,
-`exec` (`workdir`), `destroy`, `resize` (`machine` and `type` optional, `override`), plus the local
-`forward`. It sends `POST /heartbeat` every 60 s, fills in the session's agent name and the
-implicit `from`, and puts notices first. The hatchery feature registers it (user scope) and installs the
-`hatchery-compute` skill in post-start, but only when `compute.sock` exists. The `resize` tool
-keeps the old machine's ssh alias (it is retiring, not gone); `list` drops aliases of machines
-that no longer exist.
+`features/hatchery/hatchery-compute-mcp.mjs`, version 1.18.0 with the feature) maps one tool
+to each endpoint: `list`, `create` (`type`, `name`, `purpose`, `max_hours`), `destroy`,
+`exec` (`workdir`, `background`), `offers`, `host_status`, plus the local `forward`. It
+fills in the session's agent name, stores each machine's key and ssh config entry so
+`ssh <sshAlias>` works, and drops aliases of machines that no longer exist. The hatchery
+feature registers it (user scope) and installs the `hatchery-compute` skill in post-start,
+but only when `compute.sock` exists.
 
-### create (or reuse) → work → deleted when idle
+### create → work → destroyed (or cleaned up when forgotten)
 
 <figure style={{margin: "1.5rem 0"}}>
-  <svg viewBox="0 0 860 700" role="img" aria-label="Sequence diagram: create or reuse, work, idle deletion at the end of a paid hour" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
+  <svg viewBox="0 0 860 700" role="img" aria-label="Sequence diagram: create, work, deletion" style={{width: "100%", height: "auto", fontFamily: "system-ui, sans-serif", color: "inherit"}}>
     <defs>
       <marker id="seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
         <path d="M0,0 L10,5 L0,10 z" style={{fill: "#7c8794"}} />
       </marker>
     </defs>
     <rect x="10" y="10" width="120" height="36" rx="6" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
-    <text x="70" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"agents"}</text>
+    <text x="70" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"agent"}</text>
     <rect x="180" y="10" width="120" height="36" rx="6" style={{fill: "rgba(59,130,246,0.12)", stroke: "#3b82f6"}} />
     <text x="240" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"MCP shim"}</text>
     <rect x="380" y="10" width="120" height="36" rx="6" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
@@ -395,7 +288,7 @@ that no longer exist.
     <rect x="560" y="10" width="120" height="36" rx="6" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
     <text x="620" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"Hetzner API"}</text>
     <rect x="720" y="10" width="120" height="36" rx="6" style={{fill: "rgba(22,163,74,0.12)", stroke: "#16a34a"}} />
-    <text x="780" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"work machine"}</text>
+    <text x="780" y="33" textAnchor="middle" style={{fill: "currentColor", fontSize: 13, fontWeight: 600}}>{"machine"}</text>
     <line x1="70" y1="46" x2="70" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
     <line x1="240" y1="46" x2="240" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
     <line x1="440" y1="46" x2="440" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
@@ -403,23 +296,23 @@ that no longer exist.
     <line x1="780" y1="46" x2="780" y2="690" style={{stroke: "#7c8794", strokeDasharray: "3 4"}} />
 
     <line x1="70" y1="85" x2="236" y2="85" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="155" y="79" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"list, then create(reason, agent)"}</text>
+    <text x="155" y="79" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"create(type?, name?, purpose?)"}</text>
     <line x1="240" y1="120" x2="436" y2="120" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="340" y="114" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /machines + X-Hatchery-Run"}</text>
+    <text x="340" y="114" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /machines (+ agent name)"}</text>
     <rect x="446" y="134" width="300" height="42" rx="4" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
-    <text x="596" y="151" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"drone has a work machine? → reused: true"}</text>
-    <text x="596" y="168" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"else limits + budget check (403 if refused)"}</text>
+    <text x="596" y="151" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"limits: per drone, total, budget,"}</text>
+    <text x="596" y="168" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"maxCores, maxHours (403 if refused)"}</text>
     <line x1="440" y1="200" x2="616" y2="200" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="530" y="194" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"create server (cloud-init)"}</text>
     <line x1="440" y1="235" x2="776" y2="235" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="610" y="229" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh readiness probe"}</text>
     <line x1="440" y1="270" x2="244" y2="270" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
-    <text x="340" y="264" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"{ machine, reused } incl. privateKey"}</text>
+    <text x="340" y="264" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"{ machine } incl. privateKey"}</text>
     <line x1="240" y1="305" x2="74" y2="305" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5, strokeDasharray: "6 4"}} />
     <text x="155" y="299" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"machine, sshAlias (no key)"}</text>
 
     <line x1="10" y1="330" x2="850" y2="330" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
-    <text x="14" y="346" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"WORK (each agent in /work/<agent>)"}</text>
+    <text x="14" y="346" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"WORK (root; /work/<agent> by convention)"}</text>
     <line x1="70" y1="375" x2="776" y2="375" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
     <text x="425" y="369" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ssh hc-… hatchery-workdir lead · git push --no-verify hc-…:/work/lead HEAD:refs/heads/main"}</text>
     <line x1="70" y1="410" x2="776" y2="410" markerEnd="url(#seq-arrow)" style={{stroke: "#3b82f6", strokeWidth: 2}} />
@@ -429,10 +322,10 @@ that no longer exist.
     <line x1="440" y1="480" x2="776" y2="480" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="610" y="474" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"every 5 min: load sample"}</text>
     <line x1="240" y1="505" x2="436" y2="505" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
-    <text x="340" y="499" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"POST /heartbeat every 60 s"}</text>
+    <text x="340" y="499" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"or: destroy when done"}</text>
 
     <line x1="10" y1="530" x2="850" y2="530" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
-    <text x="14" y="546" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"IDLE ≥ 20 min AND ≤ 8 min LEFT IN THE PAID HOUR"}</text>
+    <text x="14" y="546" style={{fill: "currentColor", fontSize: 11, fontWeight: 700, opacity: 0.7}}>{"FORGOTTEN: IDLE ≥ 20 min AND ≤ 8 min LEFT IN THE PAID HOUR"}</text>
     <line x1="440" y1="575" x2="776" y2="575" markerEnd="url(#seq-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="610" y="569" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"rescue: bundle only what is new"}</text>
     <rect x="250" y="585" width="180" height="26" rx="4" style={{fill: "rgba(234,138,0,0.12)", stroke: "#ea8a00"}} />
@@ -442,7 +335,7 @@ that no longer exist.
     <rect x="446" y="650" width="300" height="26" rx="4" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
     <text x="596" y="668" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"ledger: destroyReason idle-hour-end"}</text>
   </svg>
-  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>One work machine's life. Solid blue arrows are direct SSH traffic from the drone; everything else goes through <code>compute.sock</code>. Agents do not destroy the shared machine — the reaper deletes it once idle, at the end of a paid hour.</figcaption>
+  <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>One machine's life. Solid blue arrows are direct SSH traffic from the drone; everything else goes through <code>compute.sock</code>. The agent destroys a machine it no longer needs; the reaper deletes one that was forgotten, at the end of a paid hour.</figcaption>
 </figure>
 
 ## Limits and configuration (enforced in the service, never in the prompt)
@@ -457,19 +350,20 @@ that no longer exist.
   "fallbackTypes": ["cpx51", "ccx33"],
   "image": "docker-ce",
   "hostId": "levin-development",
-  "limits": { "dailyBudgetEur": 20, "maxMachines": 6, "maxMachinesPerDrone": 2,
-              "maxCores": 32, "maxHours": 12, "defaultHours": 10 },
-  "bootTimeoutSec": 600, "runStaleSec": 900, "reapIntervalSec": 300,
+  "limits": { "dailyBudgetEur": 50, "maxMachines": 16, "maxMachinesPerDrone": 8,
+              "maxCores": 48, "maxHours": 12, "defaultHours": 10 },
+  "bootTimeoutSec": 600, "reapIntervalSec": 300,
   "defaultType": "cx53", "idleMinutes": 20, "hourEndMinutes": 8,
-  "upgradeAfterMinutes": 45, "retiringMaxMinutes": 15, "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
+  "rescueRetentionDays": 7, "rescueMaxMbPerDrone": 2048
 }
 ```
 
 All keys except the block itself are optional (defaults shown); numbers must be
 positive, `defaultHours <= maxHours`, `maxMachinesPerDrone <= maxMachines`,
 `hourEndMinutes < 60`. An older config that sets only `maxHours` (e.g. 8) gets
-`defaultHours = min(10, maxHours)`. `maxMachinesPerDrone` 2 = the work machine plus
-one retiring during a resize. If `hourEndMinutes` is shorter than `reapIntervalSec`,
+`defaultHours = min(10, maxHours)`; one that sets only `maxMachines` below 8 gets
+`maxMachinesPerDrone = maxMachines`. Keys of older versions (`runStaleSec`,
+`upgradeAfterMinutes`, `retiringMaxMinutes`) are ignored. If `hourEndMinutes` is shorter than `reapIntervalSec`,
 the service warns at start: the reaper could then miss the end of a paid hour.
 **Set `hostId`**: it defaults to `HATCHERY_HOST_ID` or `os.hostname()`, and inside the
 creds container that is a container id that changes with every rebuild — the reaper
@@ -505,12 +399,12 @@ caller did **not** name a `type`: then each of `fallbackTypes` (default `cpx51` 
 32 GB — then `ccx33` — 8 dedicated vCPU / 32 GB) the same way, each in every location before the
 next type, re-checked against limits and budget. A fallback type with less RAM than the default is
 skipped: **nothing smaller than the default's RAM is ever created**; if the whole chain fails the
-answer is a 403 naming every type and why ("No work machine could be created: …"). The location
+answer is a 403 naming every type and why ("No machine could be created: …"). The location
 is stored per machine (`location` in ledger, `list`, `hatchery compute list`); a fallback sets
 `placementNote`, e.g. "asked cx53, got ccx33 (8 dedicated vCPU / 32 GB) because cx53: project core
 limit (resource_limit_exceeded). Tried: …", returned as `note` by create.
 
-Every refusal of a create (also inside `resize`) is logged by the creds-service:
+Every refusal of a create is logged by the creds-service:
 `[compute] Hetzner refused <type> in <location> [<drone>] agent=<agent>: <code> (<kind>)`.
 
 Hetzner has no API for the project's resource limits. On a limit refusal the service counts
@@ -527,14 +421,11 @@ console (project → Limits), not in hatchery.
 
 The readiness probe of a new machine runs in the background, keyed by machine id, not as part
 of the HTTP request: if the request (or the agent) dies, the probe still finishes and marks the
-machine ready — or deletes it after `bootTimeoutSec`. A `create` (also `resize`)
-while the drone has a booting machine (not ready, not retiring) waits for it and returns it
-(`reused: true`) instead of creating a second one. After a restart of the service (e.g. a
+machine ready — or deletes it after `bootTimeoutSec`. `list` shows such a machine as
+`state: "booting"`. After a restart of the service (e.g. a
 crash) `resumeBooting()` probes every never-ready machine again (the rest of its boot time,
 at least 60 s; a resumed probe never deletes). The reaper probes a boot-timeout candidate one
-last time (15 s) and adopts it if it is ready after all. When an older machine turns out ready
-while a newer one already is the drone's work machine, the older one retires instead of the
-newer.
+last time (15 s) and adopts it if it is ready after all.
 
 ## Cleanup (reaper, every 5 min inside creds-service; `hatchery compute reap` by hand)
 
@@ -547,20 +438,17 @@ current paid hour — deleting earlier would save nothing, the hour is paid anyw
    hard cap (`max_hours`, default 10, at most 12); deleting a few minutes early means the
    next hour is never started.
 2. *boot-timeout* (hard) — never became ready within `bootTimeoutSec` (+60 s grace).
-3. *orphaned* (soft) — its drone no longer runs, or no run that created or used the
-   machine (create/exec) had a heartbeat for `runStaleSec`.
+3. *orphaned* (soft) — its drone no longer runs (busy or not). There is no session
+   bookkeeping: a machine of a running drone is only cleaned up when idle or expired.
 4. *idle-hour-end* (soft) — `idleMinutes ≥ compute.idleMinutes` (20), with a sample not older
    than max(15 min, 3 × `reapIntervalSec`). An unreachable machine is therefore never
    deleted as idle; expiry still applies.
-5. *retired* (hard) — only for **retiring** machines (replaced by `resize`): as soon as a
-   sample taken after it retired shows no SSH session (not in its first 3 minutes), at the
-   latest `retiringMaxMinutes` (15) after it retired, busy or not. The hour-end rule is for
-   the drone's active machine only; a retiring one is not worth the rest of its hour.
-6. *foreign* (hard) — at the provider but not live in the ledger (lost, or its record was
+5. *foreign* (hard) — at the provider but not live in the ledger (lost, or its record was
    already closed) and older than `bootTimeoutSec`.
 
-Retiring machines are judged by *expired*, *boot-timeout* and *retired* only. The rescue
-runs before every delete, so work left on a retiring machine ends up in a bundle.
+Every machine is judged on its own; a drone with several machines may lose a forgotten one
+while the others keep running. The rescue runs before every reaper delete. Destroyed
+records older than 30 days are pruned from the ledger.
 
 **The provider project may hold unrelated servers.** Every list and delete — reaper,
 agent `destroy`, `hatchery compute destroy` — goes through one helper that queries with
@@ -644,8 +532,8 @@ An unreachable machine (5 s connect timeout) is deleted without rescue.
     <line x1="210" y1="242" x2="210" y2="263" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="218" y="257" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"yes"}</text>
     <rect x="40" y="266" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
-    <text x="210" y="283" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"soft · drone gone, or no run that used"}</text>
-    <text x="210" y="298" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"it is alive (orphaned)?"}</text>
+    <text x="210" y="283" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"soft · its drone no longer runs"}</text>
+    <text x="210" y="298" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"(orphaned)?"}</text>
     <line x1="210" y1="306" x2="210" y2="327" markerEnd="url(#reap-arrow)" style={{stroke: "#7c8794", strokeWidth: 1.5}} />
     <text x="218" y="321" style={{fill: "currentColor", fontSize: 11, opacity: 0.7}}>{"no"}</text>
     <rect x="40" y="330" width="340" height="40" rx="6" style={{fill: "rgba(234,138,0,0.10)", stroke: "#ea8a00", strokeDasharray: "5 3"}} />
@@ -686,7 +574,7 @@ An unreachable machine (5 s connect timeout) is deleted without rescue.
 
     <line x1="40" y1="480" x2="740" y2="480" style={{stroke: "#7c8794", strokeWidth: 0.75}} />
     <rect x="40" y="496" width="700" height="40" rx="6" style={{fill: "rgba(127,127,127,0.12)", stroke: "#7c8794"}} />
-    <text x="390" y="513" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"then: prune runs; delete rescue bundles older than 7 days,"}</text>
+    <text x="390" y="513" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"then: prune old ledger records; rescue bundles older than 7 days,"}</text>
     <text x="390" y="528" textAnchor="middle" style={{fill: "currentColor", fontSize: 12}}>{"then the oldest per drone until it fits 2 GB"}</text>
   </svg>
   <figcaption style={{fontSize: "0.9em", opacity: 0.8, textAlign: "center"}}>Reaper decision per machine. Hard rules delete at once; soft rules wait for the last 8 minutes of the paid hour. Destroy reasons: <code>expired</code>, <code>boot-timeout</code>, <code>orphaned</code>, <code>idle-hour-end</code> (plus <code>foreign</code> and <code>vanished</code>).</figcaption>
@@ -695,7 +583,7 @@ An unreachable machine (5 s connect timeout) is deleted without rescue.
 ### CLI
 
 `hatchery compute list [--all]`, `status`, `reap [--dry-run]`, `destroy <name>`.
-`list` shows per live machine whether it is retiring, its load5 and idle minutes.
+`list` shows per live machine its drone, load5 and idle minutes.
 The ledger and keys under `<socketDir>/_compute` belong to the creds container
 (root, mode 0700/0600), so the CLI never reads them: it is a thin client of the
 creds-service **management socket** `<socketDir>/_management.sock` (0666, in the
@@ -708,7 +596,7 @@ drones cannot reach it). The service is the only process that writes the ledger.
   </thead>
   <tbody>
     <tr><td><code>GET /compute/status</code></td><td>–</td><td><code>{"{ spentTodayEur, budgetLeftEur, dailyBudgetEur, limits, liveMachines, hostId, location, image }"}</code></td></tr>
-    <tr><td><code>GET /compute/machines</code></td><td><code>?all=1</code> includes destroyed</td><td><code>{"{ machines: AdminRow[] }"}</code>, ledger + provider (<code>state</code>: live, destroyed, missing, foreign; live rows also <code>retiring, idleMinutes, load5</code>)</td></tr>
+    <tr><td><code>GET /compute/machines</code></td><td><code>?all=1</code> includes destroyed</td><td><code>{"{ machines: AdminRow[] }"}</code>, ledger + provider (<code>state</code>: live, destroyed, missing, foreign; live rows also <code>idleMinutes, load5</code>)</td></tr>
     <tr><td><code>POST /compute/reap</code></td><td><code>{"{ dryRun? }"}</code></td><td>reap report <code>{"{ dryRun, checked, sampled, actions, pruned }"}</code> (409 while the timer's reap runs)</td></tr>
     <tr><td><code>DELETE /compute/machines/:name</code></td><td>–</td><td><code>{"{ ok, costEur }"}</code>; any machine of this host, by name or provider id (reason <code>manual</code>)</td></tr>
   </tbody>
@@ -721,15 +609,15 @@ Machines are **deleted, never stopped** — stopped Hetzner servers are still bi
 
 ## Code flow (SSH only)
 
-1. Agents edit in their own worktrees of the drone's repo and push their branch to the
-   shared machine: `git push --no-verify hc-<name>:/work/<agent> HEAD:refs/heads/main` (after
+1. Agents edit in their own worktrees of the drone's repo and push their branch to a
+   machine: `git push --no-verify hc-<name>:/work/<agent> HEAD:refs/heads/main` (after
    `ssh hc-<name> hatchery-workdir <agent>` once). Installs, builds and tests run there,
    with the folder's `.hatchery-env` sourced.
 2. Results come back the same way, promptly: `git fetch hc-<name>:/work/<agent> <branch>`
    (or `scp` for files).
-3. The lead merges the sub-agent branches **locally** — they already live in the same
-   repo — and runs the full suite once in `/work/lead`.
-4. The lead opens **one** PR on GitHub with the drone's normal credentials.
+3. Branches of several agents are merged **locally** — they already live in the same
+   repo — and the full suite runs once on a machine.
+4. The drone opens **one** PR on GitHub with the drone's normal credentials.
 
 Work machines never talk to GitHub and hold no credential besides their own
 host key; they only ever receive pushes from the drone.

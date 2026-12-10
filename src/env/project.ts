@@ -84,8 +84,7 @@ projekt: ${project}
 repos:            # copy only: the authoritative list is on the host (hatchery repo list ${project})
 ${repoLines}
 maschine:
-  typ: ${opts.machineType ?? "cx53"}        # default: 16 vCPU / 32 GB, already large
-  max_typ: ccx43   # resize only on upgradeSuggested (memory pressure at once, CPU after 45 min)
+  typ: ${opts.machineType ?? "cx53"}        # usual size (16 vCPU / 32 GB); agents pick bigger or more machines as needed
 devcontainer: agent  # agents decide whether to run devcontainer up on the work machine
 ---
 
@@ -139,7 +138,8 @@ export function envClaudeMd(project: string, repos: string[], claudeAuthSection:
   return `# hatchery environment: ${project}
 
 You are in the hatchery **environment** of the project \`${project}\`: a small container on a
-shared host where you think, read and edit. Heavy work happens on the project's **work machine**.
+shared host where you think, read and edit. Heavy work happens on **work machines** you rent
+with the \`hatchery-compute\` tools.
 
 ## First: read the project description
 
@@ -152,9 +152,9 @@ the machine type and project rules. Read it before anything else. To change it, 
 - **Do not install dependencies or build here.** No \`npm/pnpm install\`, \`cargo build\`, \`docker\`,
   test suites or dev servers in the environment. The host has little disk and CPU; this is what
   filled it up before. You have no sudo on purpose.
-- **Get the work machine and clone there.** Use the \`hatchery-compute\` MCP tools (skill
-  \`hatchery-compute\`): \`list\` first, then \`create\` (it hands out the project's shared machine
-  if one is running). Work in your own folder \`/work/<agent>\`.
+- **Get a work machine and clone there.** Use the \`hatchery-compute\` MCP tools (skill
+  \`hatchery-compute\`): \`list\` shows the machines you already have, \`create\` rents a new one,
+  \`destroy\` gives it back. You are root there; \`/work/<agent>\` is a handy convention.
 - A local checkout in \`/workspaces/worktrees/\` is fine for reading and editing code, never for
   installing or building.
 

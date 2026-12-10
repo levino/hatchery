@@ -13,7 +13,7 @@ const HOUR_MS = 3_600_000;
 /** Float tolerance for EUR comparisons (sums of e.g. 0.1 * 3). */
 const EPS = 1e-9;
 
-const RAISE = "ask your lead / the user to raise it in config.json (compute.limits).";
+const RAISE = "ask the user to raise it in config.json (compute.limits).";
 const RAISE_HINT = `A${RAISE.slice(1)}`;
 
 /** Billed hours between two instants: started hours, at least one. */
@@ -151,7 +151,7 @@ export function checkCreate(input: {
       `Limit dailyBudgetEur exceeded: spent today ${eur(spent)} + reserved by running machines ${eur(reserved)} ` +
         `+ this request ${eur(request)} (${offer.type}, ${Math.ceil(hours)} h at ${eur(offer.eurPerHour)}/h) ` +
         `= ${eur(spent + reserved + request)}, budget is ${eur(limits.dailyBudgetEur)}. ` +
-        `Use a smaller machine or fewer hours, or ${RAISE}`,
+        `Destroy a machine you no longer need, use a smaller one or fewer hours (max_hours), or ${RAISE}`,
     );
   }
 }
